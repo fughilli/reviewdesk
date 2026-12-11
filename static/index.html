@@ -21,6 +21,12 @@
     <a href="/new" data-nav data-view="new" class="newws" aria-label="New workstream" title="New workstream (Shift+N)">+<span class="wide-only"> New workstream</span></a>
   </nav>
 </header>
+<div id="signin" class="signin" role="alert" hidden>
+  <strong>You're not signed in as the owner.</strong> You can read everything, but answering,
+  commenting and ticking off TODOs need the owner sign-in. Open the one-time link that
+  <code>start.sh</code> printed; the current one is always in <code>login-link.txt</code> in the
+  desk's data directory.
+</div>
 <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
 <div id="toast" role="status" aria-live="polite"></div>
 <dialog id="help">

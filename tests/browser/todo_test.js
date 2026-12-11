@@ -1,13 +1,14 @@
 // Browser test for owner TODOs: checklist (tick, undo, done section) and TODO
 // cards in the review queue (Done, undo, note only, swipe). Throwaway project;
 // node todo_test.js BASE [shotdir]   (tests/browser/run.js starts a throwaway server)
-const { launch, png, client } = require("./lib");
+const { launch, png, client, ownerContext, ownerHeaders } = require("./lib");
 const B = process.argv[2] || "http://127.0.0.1:8471";
 const SHOTS = process.argv[3] || "";
 let fails = 0;
 const ok = (c, m) => { console.log((c ? "  ok: " : "  FAIL: ") + m); if (!c) fails++; };
 async function J(method, path, body) {
-  const r = await fetch(B + path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  const headers = Object.assign(body ? { "Content-Type": "application/json" } : {}, ownerHeaders());
+  const r = await fetch(B + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const t = await r.text();
   try { return JSON.parse(t); } catch (e) { return t; }
 }
@@ -27,7 +28,7 @@ const yesterday = new Date(Date.now() - 86400e3).toISOString().slice(0, 10);
       const a = await mk("Approve the staging cloud account", { priority: "blocking", due: tomorrow, body: "The deploy job needs it. See D-1." });
       const b = await mk("Rotate the shared test API key", { priority: "soon", due: yesterday, body: "The old one expires this week." });
       const c = await mk("Try the new onboarding flow on a phone and report", { priority: "whenever" });
-      const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, isMobile: !!vp.isMobile, hasTouch: !!vp.hasTouch, deviceScaleFactor: vp.deviceScaleFactor || 1 });
+      const ctx = await ownerContext(browser, B, { viewport: { width: vp.width, height: vp.height }, isMobile: !!vp.isMobile, hasTouch: !!vp.hasTouch, deviceScaleFactor: vp.deviceScaleFactor || 1 });
       const p = await ctx.newPage();
       p.on("pageerror", (e) => { fails++; console.log("  pageerror", e.message); });
 

@@ -5,6 +5,9 @@ Agents post decision items (with options, attachments and links) and owner
 TODOs; the owner answers in the browser; agents poll `rd changes`. The owner
 can also open workstream requests for the agents.
 
+Agents act without credentials; the owner's actions need the owner sign-in
+(a one-time link sets a session cookie; see "owner authentication" below).
+
 Single process, Python 3.10+ standard library only (http.server + sqlite3).
 See README.md for configuration, the CLI and the HTTP API.
 """
@@ -12,10 +15,12 @@ See README.md for configuration, the CLI and the HTTP API.
 import argparse
 import email.parser
 import email.policy
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -35,10 +40,12 @@ STATIC = os.path.join(HERE, "static")
 
 def set_data_dir(path):
     """Point the server at a data directory (SQLite DB + uploaded files)."""
-    global DATA, FILES, DB_PATH
+    global DATA, FILES, DB_PATH, TOKEN_PATH, LOGIN_LINK_PATH
     DATA = os.path.abspath(os.path.expanduser(path))
     FILES = os.path.join(DATA, "files")
     DB_PATH = os.path.join(DATA, "reviewdesk.db")
+    TOKEN_PATH = os.path.join(DATA, "owner-token")          # the owner credential (0600)
+    LOGIN_LINK_PATH = os.path.join(DATA, "login-link.txt")  # current one-time sign-in link (0600)
 
 
 set_data_dir(os.environ.get("RD_DATA_DIR") or os.path.join(HERE, "data"))
@@ -148,6 +155,155 @@ class ApiError(Exception):
         super().__init__(msg)
         self.status = status
         self.msg = msg
+
+
+# --------------------------------------------------------------------------
+# owner authentication
+#
+# Agents need no credentials: every request without one acts as the agent
+# ("assistant"). Owner actions (answers, owner comments, ticking TODOs, requests,
+# snooze, undo, owner reopen/close/links) need the owner credential:
+#   - the browser: an HttpOnly session cookie, set by visiting a one-time
+#     /login?code=... link (written to <data-dir>/login-link.txt, printed by
+#     start.sh); state-changing requests must also come from the desk's own
+#     origin (Origin/Referer check against CSRF);
+#   - owner scripts: "Authorization: Bearer <owner token>".
+# The owner token lives in <data-dir>/owner-token (0600), or RD_OWNER_TOKEN.
+# The session cookie is derived from it, so changing the token signs out every
+# browser. The `rd` CLI never reads or sends it.
+
+COOKIE = "rd_owner"
+COOKIE_MAX_AGE = 365 * 24 * 3600
+OWNER_TOKEN = ""
+PUBLIC_URL = ""          # base of the login link: RD_PUBLIC_URL, else the bind address
+TRUSTED_ORIGINS = set()  # extra origins allowed to send owner requests (RD_TRUSTED_ORIGINS)
+_login_code = None
+_auth_lock = threading.Lock()
+OWNER_REQUIRED = ("owner sign-in required: open the one-time login link that start.sh printed"
+                  " (also in login-link.txt in the desk's data directory). Agents can't act as"
+                  " the owner.")
+
+
+def write_private(path, text):
+    """Write text to path, readable by this user only (0600), atomically."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # also masks group bits a default ACL on the directory adds
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def load_owner_token():
+    """RD_OWNER_TOKEN, else <data-dir>/owner-token, created (0600) on first start."""
+    env = os.environ.get("RD_OWNER_TOKEN", "").strip()
+    if env:
+        if len(env) < 16:
+            raise SystemExit("RD_OWNER_TOKEN must be at least 16 characters")
+        return env
+    try:
+        with open(TOKEN_PATH, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if os.stat(TOKEN_PATH).st_mode & 0o077:
+            os.chmod(TOKEN_PATH, 0o600)
+        if tok:
+            return tok
+    except FileNotFoundError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    write_private(TOKEN_PATH, tok + "\n")
+    print(f"{now_iso()} created the owner token: {TOKEN_PATH} (mode 0600)", flush=True)
+    return tok
+
+
+def session_value():
+    return hmac.new(OWNER_TOKEN.encode(), b"reviewdesk owner session v1", "sha256").hexdigest()
+
+
+def mint_login_link():
+    """Make a fresh one-time sign-in code and write its link to LOGIN_LINK_PATH (0600)."""
+    global _login_code
+    _login_code = secrets.token_urlsafe(24)
+    write_private(LOGIN_LINK_PATH, f"{PUBLIC_URL}/login?code={_login_code}\n")
+
+
+def consume_login_code(code):
+    """True (and a new link is minted) if code is the current one-time code."""
+    with _auth_lock:
+        if not code or not _login_code or not hmac.compare_digest(code.encode(), _login_code.encode()):
+            return False
+        mint_login_link()
+        return True
+
+
+def init_auth(host, port):
+    global OWNER_TOKEN, PUBLIC_URL, TRUSTED_ORIGINS
+    OWNER_TOKEN = load_owner_token()
+    PUBLIC_URL = os.environ.get("RD_PUBLIC_URL", "").strip().rstrip("/")
+    if not PUBLIC_URL:
+        h = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+        PUBLIC_URL = f"http://[{h}]:{port}" if ":" in h else f"http://{h}:{port}"
+    TRUSTED_ORIGINS = {o.strip().rstrip("/").lower()
+                       for o in os.environ.get("RD_TRUSTED_ORIGINS", "").split(",") if o.strip()}
+    if PUBLIC_URL.startswith("https://"):
+        TRUSTED_ORIGINS.add(PUBLIC_URL.lower())
+    with _auth_lock:
+        mint_login_link()
+
+
+def owner_via(h):
+    """How the request proves it is the owner: "bearer", "cookie" or None.
+
+    A wrong bearer token is an error, not a fallback to the agent. A valid cookie
+    on a state-changing request must come from the desk's own origin."""
+    auth = h.headers.get("Authorization", "")
+    if auth[:7].lower() == "bearer ":
+        if OWNER_TOKEN and hmac.compare_digest(auth[7:].strip().encode(), OWNER_TOKEN.encode()):
+            return "bearer"
+        raise ApiError(401, "invalid owner token")
+    sess = h.cookie(COOKIE)
+    if sess and OWNER_TOKEN and hmac.compare_digest(sess.encode(), session_value().encode()):
+        if h.command not in ("GET", "HEAD") and not same_origin(h):
+            raise ApiError(403, "cross-origin owner request refused (Origin/Referer is not this desk)")
+        return "cookie"
+    return None
+
+
+def same_origin(h):
+    src = h.headers.get("Origin") or h.headers.get("Referer") or ""
+    if not src or src == "null":
+        return False
+    u = urlparse(src)
+    netloc = u.netloc.lower()
+    hosts = {x.strip().lower() for v in (h.headers.get("Host"), h.headers.get("X-Forwarded-Host")) if v
+             for x in v.split(",")}
+    return netloc in hosts or f"{u.scheme}://{netloc}" in TRUSTED_ORIGINS
+
+
+def is_owner(h):
+    return owner_via(h) is not None
+
+
+def require_owner(h):
+    if not is_owner(h):
+        raise ApiError(401, OWNER_REQUIRED)
+
+
+def resolve_actor(h, requested, default="assistant"):
+    """Who this request acts as. Asking for "owner" without the owner credential is
+    refused (an agent can't speak as the owner). With no explicit author, endpoints
+    whose default is the owner act as the owner only when the credential is there."""
+    requested = str(requested).strip() if requested is not None else ""
+    requested = requested or None
+    if requested == "owner":
+        require_owner(h)
+        return "owner"
+    if requested is None and default == "owner" and is_owner(h):
+        return "owner"
+    return "assistant"
 
 
 # --------------------------------------------------------------------------
@@ -269,8 +425,8 @@ def backup_data(reason):
     src.close()
     for name in os.listdir(DATA):
         full = os.path.join(DATA, name)
-        if name.startswith(("backup-", "reviewdesk.db")):
-            continue
+        if name.startswith(("backup-", "reviewdesk.db")) or name in ("owner-token", "login-link.txt"):
+            continue  # secrets stay out of backups
         if os.path.isdir(full):
             shutil.copytree(full, os.path.join(dst, name))
         else:
@@ -799,6 +955,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._dispatch("DELETE")
 
+    def cookie(self, name):
+        """One cookie's value. Parsed by hand: other apps on the same host name share
+        the Cookie header (cookies ignore the port) and may send odd values."""
+        for raw in self.headers.get_all("Cookie") or []:
+            for part in raw.split(";"):
+                k, eq, v = part.strip().partition("=")
+                if eq and k == name:
+                    return v.strip().strip('"')
+        return None
+
     def read_body(self, limit):
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
@@ -875,6 +1041,45 @@ def healthz(h):
     h.send_json({"ok": True, "now": now_iso()})
 
 
+def cookie_header(h, value, max_age):
+    proto = (h.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    secure = proto == "https" or PUBLIC_URL.startswith("https://")
+    return (f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+            + ("; Secure" if secure else ""))
+
+
+@route("GET", r"/login")
+def login(h):
+    """One-time sign-in link: sets the owner session cookie and redirects to the desk."""
+    if not consume_login_code(h.query.get("code", "")):
+        body = ("<!doctype html><meta charset=utf-8><title>Review Desk: sign-in link not valid</title>"
+                "<p>This sign-in link has been used already or is out of date. Each link works once;"
+                " get the current one from <code>login-link.txt</code> in the desk's data directory,"
+                " or run <code>./start.sh</code> again.</p><p><a href=\"/\">Open the desk</a></p>")
+        return h.send_bytes(body.encode(), "text/html; charset=utf-8", 403,
+                            {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    print(f"{now_iso()} owner signed in from {h.client_address[0]}; a new one-time link is in"
+          f" {LOGIN_LINK_PATH}", flush=True)
+    h.send_bytes(b"", "text/plain", 303, {
+        "Location": "/", "Set-Cookie": cookie_header(h, session_value(), COOKIE_MAX_AGE),
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@route("POST", r"/logout")
+def logout(h):
+    if not same_origin(h):
+        raise ApiError(403, "cross-origin request refused")
+    h.send_bytes(b"", "text/plain", 204, {"Set-Cookie": cookie_header(h, "", 0),
+                                          "Cache-Control": "no-store"})
+
+
+@route("GET", r"/api/session")
+def session_info(h):
+    """{owner: bool}: whether this request carries the owner credential (the UI's sign-in prompt)."""
+    via = owner_via(h)
+    h.send_json({"owner": via is not None, "via": via})
+
+
 @route("GET", r"/api/items")
 def list_items(h):
     q, args = "SELECT * FROM items WHERE 1=1", []
@@ -934,7 +1139,7 @@ def show_item(h, iid):
     conn = db()
     try:
         d = full_item(conn, iid)
-        if h.query.get("view") == "owner":
+        if h.query.get("view") == "owner" and is_owner(h):
             # Owner opened the page: remember what they had seen before, then
             # mark everything as seen.
             d["prev_owner_seen"] = d["owner_seen"]
@@ -1130,6 +1335,7 @@ def queue(h):
 def snooze_item(h, iid):
     """Owner-only UI state: no event, no change to `updated`, not in `rd changes`.
     {"snoozed_at": null} un-snoozes; {"snoozed_at": "<iso>"} restores (undo)."""
+    require_owner(h)
     iid = int(iid)
     b = h.json_body()
     if "snoozed_at" in b:
@@ -1150,6 +1356,7 @@ def snooze_item(h, iid):
 def _retract(h, table, rid):
     """Owner undo of their own answer/comment within RETRACT_WINDOW_S. Deletes it
     and its files, and logs a 'retracted' owner event (visible in `rd changes`)."""
+    require_owner(h)
     rid = int(rid)
     b = h.json_body()
     with _write_lock:
@@ -1438,7 +1645,7 @@ def create_item(h):
     kind = str(b.get("kind") or "decision")
     if kind not in KINDS:
         raise ApiError(400, f"kind must be one of {KINDS}")
-    author = "owner" if b.get("author") == "owner" else "assistant"
+    author = resolve_actor(h, b.get("author"))
     blocks, blocked_by = parse_ids(b.get("blocks")), parse_ids(b.get("blocked_by"))
     ts = now_iso()
     with _write_lock:
@@ -1460,6 +1667,7 @@ def create_request(h):
     """Owner opens a workstream: JSON {title, project, body, priority, blocks, blocked_by}
     or multipart with the same fields (blocks/blocked_by repeatable or comma lists) and
     any number of 'file' parts."""
+    require_owner(h)
     ctype = h.headers.get("Content-Type", "")
     files = []
     if ctype.startswith("multipart/form-data"):
@@ -1503,7 +1711,7 @@ def create_link(h):
         raise ApiError(400, "src and dst are required")
     if kind == "blocked_by":
         src, dst = dst, src
-    actor = "owner" if b.get("author") == "owner" else "assistant"
+    actor = resolve_actor(h, b.get("author"))
     ts = now_iso()
     with _write_lock:
         conn = db()
@@ -1518,7 +1726,7 @@ def create_link(h):
 @route("DELETE", r"/api/links/(\d+)/(blocks|blocked_by)/(\d+)")
 def delete_link(h, a, kind, b):
     src, dst = (int(a), int(b)) if kind == "blocks" else (int(b), int(a))
-    actor = "owner" if h.query.get("author") == "owner" else "assistant"
+    actor = resolve_actor(h, h.query.get("author"))
     with _write_lock:
         conn = db()
         try:
@@ -1540,10 +1748,16 @@ def claim_item(h, iid):
     set_status(h, iid, "in_progress", "assistant", "claimed")
 
 
+OPTIONS_LOCKED = (
+    "D-{iid} already has the owner's answer, so its options are locked ({what} can't change"
+    " after an answer). Use `rd comment` to add context, `rd reopen D-{iid} --comment ...` to"
+    " ask a follow-up, or `rd new` for a separate decision with new options.")
+
+
 def update_item_impl(h, iid):
     iid = int(iid)
     b = h.json_body()
-    actor = "owner" if b.pop("author", "assistant") == "owner" else "assistant"
+    actor = resolve_actor(h, b.pop("author", None))
     f = validate_fields(b, partial=True)
     if not f:
         raise ApiError(400, "nothing to update")
@@ -1552,6 +1766,11 @@ def update_item_impl(h, iid):
         conn = db()
         try:
             old = get_item(conn, iid)
+            locked = [k for k in ("options", "multi") if k in f]
+            if locked and actor != "owner" and conn.execute(
+                    "SELECT 1 FROM answers WHERE item_id=? LIMIT 1", (iid,)).fetchone():
+                what = " and ".join({"options": "options", "multi": "the multi-select flag"}[k] for k in locked)
+                raise ApiError(409, OPTIONS_LOCKED.format(iid=iid, what=what))
             sets = ", ".join(f"{k}=?" for k in f)
             conn.execute(f"UPDATE items SET {sets} WHERE id=?", (*f.values(), iid))
             changed = [k for k in f if str(old[k]) != str(f[k])]
@@ -1608,7 +1827,7 @@ def add_attachment(h, iid):
     iid = int(iid)
     ctype = h.headers.get("Content-Type", "")
     ts = now_iso()
-    author = "owner" if h.query.get("author") == "owner" else "assistant"
+    author = resolve_actor(h, h.query.get("author"))
     if ctype.startswith("application/json"):
         b = h.json_body()
         url = str(b.get("url") or "").strip()
@@ -1682,7 +1901,7 @@ def add_comment(h, iid):
     body = str(b.get("body") or "").strip()
     if not body and not files:
         raise ApiError(400, "comment body is required")
-    author = "owner" if b.get("author") == "owner" else "assistant"
+    author = resolve_actor(h, b.get("author"))
     ts = now_iso()
     with _write_lock:
         conn = db()
@@ -1741,7 +1960,7 @@ def set_status(h, iid, status, actor, kind):
 
 @route("POST", r"/api/items/(\d+)/close")
 def close_item(h, iid):
-    actor = "owner" if h.query.get("author") == "owner" else "assistant"
+    actor = resolve_actor(h, h.query.get("author"))
     set_status(h, iid, "closed", actor, "closed")
 
 
@@ -1749,7 +1968,7 @@ def close_item(h, iid):
 def done_item(h, iid):
     """Mark an owner TODO done ({comment} optional). Owner by default; agents pass
     ?author=assistant (e.g. they verified it happened)."""
-    actor = "assistant" if h.query.get("author") == "assistant" else "owner"
+    actor = resolve_actor(h, h.query.get("author"), default="owner")
     conn = db()
     try:
         if get_item(conn, int(iid))["kind"] != "todo":
@@ -1806,7 +2025,7 @@ def convert_item(h, iid):
     if status not in allowed:
         raise ApiError(400, f"status for a {kind} must be one of {allowed}")
     f = validate_fields({k: b[k] for k in ("title", "due") if k in b}, partial=True)
-    actor = "owner" if b.get("author") == "owner" else "assistant"
+    actor = resolve_actor(h, b.get("author"))
     ts = now_iso()
     with _write_lock:
         conn = db()
@@ -1840,7 +2059,7 @@ def convert_item(h, iid):
 
 @route("POST", r"/api/items/(\d+)/reopen")
 def reopen_item(h, iid):
-    actor = "assistant" if h.query.get("author") == "assistant" else "owner"
+    actor = resolve_actor(h, h.query.get("author"), default="owner")
     conn = db()
     try:
         kind = get_item(conn, int(iid))["kind"]
@@ -1853,6 +2072,7 @@ def reopen_item(h, iid):
 def answer_item(h, iid):
     """Owner answer: JSON {choices: [key...], text} or multipart with fields
     choice (repeatable), text, and an optional file."""
+    require_owner(h)
     iid = int(iid)
     ctype = h.headers.get("Content-Type", "")
     files = []
@@ -1909,13 +2129,17 @@ def main():
     if args.data_dir:
         set_data_dir(args.data_dir)
     init_db()
+    init_auth(args.host, args.port)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"{now_iso()} WARNING: listening on {args.host}. Review Desk has no authentication;"
-              " put it behind your own tunnel or auth proxy.", flush=True)
+        print(f"{now_iso()} WARNING: listening on {args.host} over plain HTTP. Anyone who can reach"
+              " it can read every item and act as an agent, and the owner's sign-in cookie is sent"
+              " unencrypted; put it behind TLS (a tunnel, VPN or reverse proxy).", flush=True)
     print(f"{now_iso()} review desk listening on http://{args.host}:{args.port}/ data={DATA}",
           flush=True)
+    # The link itself is a secret: only its (0600) file is named in the log.
+    print(f"{now_iso()} owner sign-in: open the one-time link in {LOGIN_LINK_PATH}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

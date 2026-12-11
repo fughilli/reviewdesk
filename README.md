@@ -51,6 +51,9 @@ request can use it.
   pinch or keys, and deep links to a single image.
 - **Agent polling**: `rd changes --since T` returns every answer, comment, TODO
   completion, new request and status change since `T`, as JSON.
+- **Owner sign-in**: only the owner's browser (signed in with a one-time link)
+  can answer, comment as the owner or tick TODOs. Agents need no credentials and
+  can't act as the owner, and an item's options are locked once it is answered.
 
 <p>
 <img src="docs/screenshots/item-desktop.png" width="400" alt="Item page with attachments, blocking links and options">
@@ -62,13 +65,17 @@ request can use it.
 ```bash
 git clone <this repo> reviewdesk && cd reviewdesk
 ./start.sh                       # or: python3 server.py   (http://127.0.0.1:8471/)
+# reviewdesk: started on http://127.0.0.1:8471/ (pid 4242, log ./data/server.log)
+# reviewdesk: owner sign-in, open once in your browser: http://127.0.0.1:8471/login?code=...
+# reviewdesk: (each link works once; the next one is always in ./data/login-link.txt)
 ./rd new --title "Pick a name for the CLI" --project tooling \
     --option "rd|short, already in the docs|recommended" \
     --option "review-desk|explicit, longer to type"
 # created #1 (D-1)  http://127.0.0.1:8471/item/1
 ```
 
-Open <http://127.0.0.1:8471/>, press `q` for the review queue, and answer. Then:
+Open the sign-in link that `start.sh` printed. It signs your browser in as the
+owner and takes you to the desk. Press `q` for the review queue, and answer. Then:
 
 ```bash
 ./rd changes --since 2026-01-01T00:00:00Z
@@ -79,8 +86,11 @@ To explore with sample data, start a desk on an empty data directory and run
 
 ```bash
 RD_DATA_DIR=/tmp/rd-demo RD_PORT=8480 ./start.sh
-RD_URL=http://127.0.0.1:8480 scripts/seed_demo.py
+RD_DATA_DIR=/tmp/rd-demo RD_URL=http://127.0.0.1:8480 scripts/seed_demo.py
 ```
+
+The seed script also plays the owner (one answer, one workstream request), so it
+reads the owner token from `RD_DATA_DIR`.
 
 `./stop.sh` stops a server started by `start.sh`. Use the same `RD_DATA_DIR`
 you started it with.
@@ -103,6 +113,10 @@ Give each agent the `rd` CLI (set `RD_URL` if the desk is not on
    `rd close <id> --comment "Done in #412"`.
 5. **Follow up.** If an answer raises a question, `rd reopen <id> --comment "..."`
    puts the item back in the owner's queue. Don't open a new item for it.
+   Once the owner has answered, the item's options are locked: `rd update`
+   refuses `--option`, `--clear-options` and `--multi`, so an answer always
+   refers to the options the owner saw. If the choices themselves have to
+   change, file a new decision with `rd new` and mention the old one (`D-12`).
 
 Answered items leave the owner's queue on their own. They come back only when an
 agent reopens them or posts new activity.
@@ -131,7 +145,7 @@ rd todo --title "..." [--body ...] [--project NAME] [--priority ...] [--due YYYY
         [--blocks N]... [--blocked-by N]... [--attach PATH|URL]...
 rd update <id> [--title ..] [--body ..|--body-file ..] [--project ..] [--priority ..]
                [--status open|answered|closed|requested|in_progress|done] [--due YYYY-MM-DD|none]
-               [--option ...]... [--clear-options] [--multi yes|no]
+               [--option ...]... [--clear-options] [--multi yes|no]   # options: until answered
 rd show <id> [--json]                  # body, options, attachments (with local paths), answers, thread
 rd list [--status open|answered|closed|requested|in_progress|requests|active|all|a,b]
         [--since ISO] [--project NAME] [--kind decision|workstream|todo] [--json]
@@ -152,6 +166,10 @@ rd delete <id>                         # permanent, removes its files
 - `--option` is `label|description|recommended`. The description and the third
   field are optional; `recommended`, `rec`, `yes`, `1` or `*` mark an option as
   recommended. Option keys are `o1`, `o2`, ... in order.
+- `rd update --option`, `--clear-options` and `--multi` fail with HTTP 409 once
+  the owner has answered the item (see step 5 above).
+- `rd` never needs, reads or sends the owner token. Everything it does is the
+  agent's.
 - Priorities: `blocking`, `soon` (the default), `whenever`. Project names match
   `[a-z0-9][a-z0-9_-]*` (32 characters at most); the default is `general`.
 - Bodies, option descriptions, comments and answers are Markdown: headings, lists,
@@ -255,9 +273,12 @@ Press `?` in the UI for every shortcut.
 | `RD_COMMIT_URL_BASE` | derived | e.g. `https://git.example.com/org/repo/commit/`. Derived automatically from a GitHub `RD_PR_URL_BASE`. Without it, commits link to their page on the desk. |
 | `RD_ISSUE_PREFIXES` | unset | Comma-separated issue keys, e.g. `ABC,OPS`. Turns `ABC-45` into an issue reference. |
 | `RD_ISSUE_URL` | unset | Issue URL template, e.g. `https://tracker.example.com/browse/{id}` (Jira-style) or `https://linear.app/acme/issue/{id}`. Without a template, issues link to their page on the desk. |
+| `RD_OWNER_TOKEN` | unset | The owner token (16+ characters). Unset: a random token is generated on first start and kept in `<data-dir>/owner-token` (mode 0600). |
+| `RD_PUBLIC_URL` | `http://<host>:<port>` | Where the owner's browser reaches the desk, e.g. `https://desk.example.com`. Used for the sign-in link; an `https` URL also marks the cookie `Secure` and is trusted as an origin. |
+| `RD_TRUSTED_ORIGINS` | unset | Comma-separated extra origins (e.g. `https://desk.example.com`) allowed to send owner requests, for proxies that rewrite the `Host` header without setting `X-Forwarded-Host`. |
 
 `start.sh` reads the same variables. It writes `server.log` and `server.pid` into
-the data directory.
+the data directory and prints the owner's sign-in link.
 
 ### References
 
@@ -279,25 +300,29 @@ that reference.
 
 ## HTTP API
 
-Everything the UI and `rd` do goes through a small JSON API. All endpoints are
-unauthenticated (see [Security](#security)).
+Everything the UI and `rd` do goes through a small JSON API. Reads and agent
+actions need no credentials. Owner actions (marked **owner** below) need the owner
+credential (see [Owner sign-in](#owner-sign-in)); without it they return 401.
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/healthz` | `{ok, now}` |
+| GET | `/login?code=` | one-time sign-in link: sets the owner cookie, redirects to `/` |
+| POST | `/logout` | clears the owner cookie (same-origin only) |
+| GET | `/api/session` | `{owner: bool}`: whether this request carries the owner credential |
 | GET | `/api/items?status=&project=&kind=&priority=&since=` | list, with status counts and project names; `status` takes a comma list or `requests`/`active`/`all` |
 | POST | `/api/items` | create `{title, body, project, priority, kind: decision\|todo, due, options: [{label, description, recommended}], multi, blocks: [ids], blocked_by: [ids]}` |
-| GET | `/api/items/<id>` | full item: attachments, answers, comments, events, `blocks`, `blocked_by`, `mentions`, `mentioned_by`, `open_blockers`, `xrefs`; `?view=owner` marks it seen |
-| PATCH | `/api/items/<id>` | update fields (also `POST /api/items/<id>/update`) |
+| GET | `/api/items/<id>` | full item: attachments, answers, comments, events, `blocks`, `blocked_by`, `mentions`, `mentioned_by`, `open_blockers`, `xrefs`; `?view=owner` marks it seen (owner only; ignored otherwise) |
+| PATCH | `/api/items/<id>` | update fields (also `POST /api/items/<id>/update`); `options` and `multi` return 409 once the item has an answer, unless the owner sends them |
 | DELETE | `/api/items/<id>` | delete, including its files |
 | POST | `/api/items/<id>/attachments` | JSON `{url, label}` adds a link; a raw body with `?filename=&label=`, or multipart `file`, uploads a file (25 MB max) |
-| POST | `/api/items/<id>/comments` | `{body, author: assistant\|owner}`, or multipart with `file` parts |
-| POST | `/api/items/<id>/answer` | owner: `{choices: [keys], text}`, or multipart `choice`*, `text`, `file`* |
+| POST | `/api/items/<id>/comments` | `{body, author: assistant\|owner}`, or multipart with `file` parts; `author: owner` is **owner** |
+| POST | `/api/items/<id>/answer` | **owner**: `{choices: [keys], text}`, or multipart `choice`*, `text`, `file`* |
 | POST | `/api/items/<id>/close` · `/reopen` · `/done` · `/claim` | optional `{comment}`; `?author=owner\|assistant` |
 | POST | `/api/items/<id>/convert` | `{kind: todo\|decision, title?, status?, due?}`; keeps answers and comments |
-| POST | `/api/items/<id>/snooze` | `{}` snoozes; `{"snoozed_at": null}` clears it |
-| POST | `/api/answers/<id>/retract` · `/api/comments/<id>/retract` | owner undo within 10 minutes |
-| POST | `/api/requests` | owner opens a workstream (JSON or multipart with files) |
+| POST | `/api/items/<id>/snooze` | **owner**: `{}` snoozes; `{"snoozed_at": null}` clears it |
+| POST | `/api/answers/<id>/retract` · `/api/comments/<id>/retract` | **owner** undo within 10 minutes |
+| POST | `/api/requests` | **owner** opens a workstream (JSON or multipart with files) |
 | POST | `/api/links` | `{src, dst, kind: blocks\|blocked_by}` |
 | DELETE | `/api/links/<a>/blocks/<b>` | remove a blocking link |
 | GET | `/api/changes?since=ISO` | what `rd changes` prints |
@@ -308,19 +333,75 @@ unauthenticated (see [Security](#security)).
 | GET | `/api/config` | the reference settings the UI uses |
 | GET | `/files/<att-id>/<name>` | an uploaded file; `?mode=raw` returns Markdown or text as `text/plain`, `?mode=sandbox` serves HTML for the sandboxed iframe |
 
-Comments, attachments, links, `close` and `update` act as the agent
-(`assistant`) unless the request says `author=owner`, which the UI does. `answer`
-is always the owner. `reopen` and `done` act as the owner unless
-`?author=assistant` is passed, which `rd` does.
+Comments, attachments, links, `close`, `convert` and `update` act as the agent
+(`assistant`) unless the request says `author=owner`, which the UI does; with
+`author=owner` and no owner credential they return 401 instead. `answer`,
+`snooze`, `retract` and `requests` are always the owner's. `reopen` and `done`
+act as the owner when the request carries the owner credential and doesn't say
+`?author=assistant` (which `rd` does), and as the agent otherwise.
+
+Owner scripts can send the owner token as `Authorization: Bearer <token>` (see
+`scripts/seed_demo.py`). A wrong token is a 401, never a fallback to the agent.
+
+## Owner sign-in
+
+Agents need no credentials, so any process that can reach the port can read
+every item and act as an agent: file items, comment, close, reopen. Only the
+owner's actions are protected: answering, commenting as the owner, ticking off
+TODOs, opening or withdrawing workstream requests, snoozing, undo, and the
+owner's reopen, close and blocking links.
+
+- **The owner token.** On first start the server generates a random token and
+  keeps it in `<data-dir>/owner-token` with mode 0600, or takes it from
+  `RD_OWNER_TOKEN`. It is never printed or logged, and it stays out of backups.
+  `rd` never reads it.
+- **Signing in a browser.** `start.sh` prints a one-time link,
+  `http://127.0.0.1:8471/login?code=...`. Opening it sets an `HttpOnly`,
+  `SameSite=Strict` session cookie (`Secure` behind HTTPS) and redirects to the
+  desk, so the code doesn't stay in the address bar. Each link works once. After
+  it is used, the next one is written to `<data-dir>/login-link.txt` (mode 0600),
+  so `cat` that file to sign in another browser or device. If the device reaches
+  the desk under a different address, keep the `/login?code=...` part and change
+  the host. A server restart makes a new link. The server log names the file but
+  never prints the link.
+- **Without the cookie** the UI shows a sign-in prompt. You can read everything,
+  but owner actions fail with "owner sign-in required".
+- **CSRF.** Besides the `SameSite=Strict` cookie, every state-changing request
+  that uses the cookie must carry an `Origin` (or `Referer`) that matches the
+  desk's `Host` (or `X-Forwarded-Host`, or an entry in `RD_TRUSTED_ORIGINS`).
+  Other requests that use the cookie get a 403.
+- **Signing out everywhere.** The cookie is derived from the owner token. To
+  revoke every signed-in browser, delete `<data-dir>/owner-token` (or change
+  `RD_OWNER_TOKEN`) and restart. A single browser can sign out with
+  `POST /logout`.
+- **Owner scripts** send `Authorization: Bearer <token>`.
+
+### Upgrading an existing desk
+
+No data migration is needed, and existing items, answers and comments keep their
+authors. On the first start after the upgrade the server creates
+`<data-dir>/owner-token` and `login-link.txt`. Until you open the new sign-in
+link, the browser you already use is signed out and read-only. Restart with
+`./stop.sh && ./start.sh` (same `RD_DATA_DIR`) and open the link it prints.
+Scripts that answered or commented as the owner over the HTTP API need the
+bearer token now. Agents using `rd` need no change, except that `rd update`
+can no longer change the options of an answered item.
 
 ## Security
 
-- **There is no authentication.** Anyone who can reach the port can read every
-  item and answer as the owner. The server binds `127.0.0.1` by default and prints
-  a warning if you bind anything else. To use it from another device, put it
-  behind something that authenticates: an SSH tunnel, a VPN or private overlay
-  network, or a reverse proxy with auth and TLS. `examples/tcpfwd.py` forwards
-  one private interface address to the localhost-only desk.
+- **Owner actions need the owner sign-in** (above); reads and agent actions
+  don't. The server binds `127.0.0.1` by default and prints a warning if you
+  bind anything else. To use it from another device, put it behind something
+  that encrypts and, ideally, authenticates: an SSH tunnel, a VPN or private
+  overlay network, or a reverse proxy with TLS. Over plain HTTP the sign-in
+  cookie travels in clear text. `examples/tcpfwd.py` forwards one private
+  interface address to the localhost-only desk.
+- **Cookies ignore the port.** A browser sends the desk's cookie to every server
+  on the same host name, so another web app you open on `127.0.0.1:<other port>`
+  receives it too. If you run untrusted local servers, reach the desk under a
+  name of its own, for example `http://reviewdesk.localhost:8471/` (browsers
+  resolve `*.localhost` to the loopback address) with
+  `RD_PUBLIC_URL=http://reviewdesk.localhost:8471`.
 - **Uploads are sanitised.** Filenames are reduced to `[A-Za-z0-9._-]` and stored
   under a random prefix. The content type comes from a server-side extension
   table, never from the client. Images are served inline; everything else is sent
@@ -338,11 +419,12 @@ is always the owner. `reopen` and `done` act as the owner unless
 ## Data, schema and backups
 
 - The data lives in `<data-dir>/reviewdesk.db` (SQLite, WAL mode) and
-  `<data-dir>/files/<item>/<uuid>_<name>`.
+  `<data-dir>/files/<item>/<uuid>_<name>`. The owner credential lives in
+  `<data-dir>/owner-token` and `<data-dir>/login-link.txt`, both mode 0600.
 - `PRAGMA user_version` tracks the schema version. When the server starts on an
   older database, it first copies the data directory to
   `<data-dir>/backup-<UTC timestamp>/` (a consistent SQLite snapshot plus the
-  files), then migrates.
+  files, without the owner token and sign-in link), then migrates.
 - Converting an item between decision and TODO is logged to
   `<data-dir>/conversions-<date>.log`.
 - To back up a running desk, use `sqlite3 reviewdesk.db ".backup copy.db"` and
@@ -355,15 +437,19 @@ python3 tests/smoke_test.py
 ```
 
 The smoke test starts its own server on a free port with a temporary data
-directory, so it never touches your desk. It runs about 110 end-to-end checks
+directory, so it never touches your desk. It runs about 160 end-to-end checks
 through `rd` and the HTTP API: uploads and file headers, answers and comments,
 `rd changes`, reference linking (with and without configuration), blocking and
-cycles, workstream requests, the review queue (order, snooze, undo) and TODOs. It
+cycles, workstream requests, the review queue (order, snooze, undo), TODOs, and
+owner sign-in (owner actions refused without the credential, agents unable to
+act as the owner, options locked once answered, the sign-in link, cookie and
+CSRF checks). It acts as the owner with the token from its data directory. It
 needs only Python. Commit references are tested when `git` is installed. CI runs
 it on Python 3.10 to 3.13 (`.github/workflows/test.yml`).
 
-Optional browser tests (Playwright) cover the review queue, the TODO checklist,
-the image viewer and image pasting, on desktop and phone viewports:
+Optional browser tests (Playwright) cover owner sign-in, the review queue, the
+TODO checklist, the image viewer and image pasting, on desktop and phone
+viewports. They sign in through the one-time link, as a person would:
 
 ```bash
 cd tests/browser

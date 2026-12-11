@@ -67,6 +67,12 @@ kbd {
 }
 .muted { color: var(--muted); }
 .error { color: var(--block); }
+.signin {
+  margin: 0; padding: 10px 16px; font-size: 14px;
+  background: var(--soon-bg); color: var(--fg);
+  border-bottom: 1px solid var(--line);
+}
+.signin[hidden] { display: none; }
 
 .top {
   position: sticky; top: 0; z-index: 5;

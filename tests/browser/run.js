@@ -8,7 +8,7 @@ const os = require("os");
 const path = require("path");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const ALL = ["viewer_test.js", "paste_test.js", "queue_test.js", "todo_test.js"];
+const ALL = ["auth_test.js", "viewer_test.js", "paste_test.js", "queue_test.js", "todo_test.js"];
 
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
 
@@ -17,7 +17,9 @@ const freePort = () => new Promise((res) => { const s = net.createServer(); s.li
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rd-browser-"));
   const port = await freePort();
   const base = "http://127.0.0.1:" + port;
-  const env = Object.assign({}, process.env, { RD_DATA_DIR: path.join(tmp, "data"), RD_PR_URL_BASE: "https://github.com/example/project/pull/" });
+  // The tests read the owner token and the one-time sign-in link from this data directory.
+  process.env.RD_DATA_DIR = path.join(tmp, "data");
+  const env = Object.assign({}, process.env, { RD_PR_URL_BASE: "https://github.com/example/project/pull/" });
   const srv = spawn(process.env.PYTHON || "python3", [path.join(ROOT, "server.py"), "--port", String(port)], { env, stdio: ["ignore", "ignore", fs.openSync(path.join(tmp, "server.log"), "w")] });
   let up = false;
   for (let i = 0; i < 100 && !up; i++) {

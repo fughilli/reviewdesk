@@ -3,10 +3,13 @@
 
 Starts its own server on a free port with a throwaway data directory, then:
 creates items through the rd CLI (options, PNG, link, HTML and Markdown files),
-answers and comments as the owner through the browser endpoints, reads them back
+answers and comments as the owner (with the owner token from the data
+directory, as an owner script would), reads them back
 with `rd changes`, checks upload sanitising and file headers, reference linking,
 blocking links, workstream requests, the review queue and owner TODOs, and
-deletes what it created. Stops the server at the end. Exit 0 = pass.
+owner authentication (sign-in link, cookie, CSRF, agents can't act as the owner,
+options locked once answered), and deletes what it created. Stops the server
+at the end. Exit 0 = pass.
 
     python3 tests/smoke_test.py
 """
@@ -31,6 +34,7 @@ SERVER = os.path.join(ROOT, "server.py")
 TMP = tempfile.mkdtemp(prefix="rd-smoke-")
 DATA = os.path.join(TMP, "data")
 BASE = ""
+OWNER = {}  # Authorization header with the owner token, read from the data directory
 created = []
 
 # Reference linking is off by default; the test turns every kind on.
@@ -88,6 +92,8 @@ def start_server():
     if proc.poll() is not None:
         raise SystemExit("server did not start:\n" + open(os.path.join(TMP, "server.log")).read())
     os.environ["RD_URL"] = BASE  # for the rd subprocesses
+    with open(os.path.join(DATA, "owner-token")) as f:
+        OWNER["Authorization"] = "Bearer " + f.read().strip()
     return proc
 
 
@@ -99,12 +105,18 @@ def rd(*args):
 
 
 def req(method, path, data=None, headers=None):
+    """An unauthenticated request: what an agent (or anyone else on the network) can send."""
     rq = urllib.request.Request(BASE + path, data=data, method=method, headers=headers or {})
     try:
         with urllib.request.urlopen(rq, timeout=30) as r:
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def oreq(method, path, data=None, headers=None):
+    """The same request with the owner credential."""
+    return req(method, path, data, dict(headers or {}, **OWNER))
 
 
 def multipart(fields, files):
@@ -185,18 +197,18 @@ def main():
         check(st == 200, f"GET {path} 200")
 
     print("owner answers + comments (browser endpoints)")
-    st, _, _ = req("POST", f"/api/items/{iid}/answer", json.dumps({"choices": ["o1", "o2"]}).encode(),
+    st, _, _ = oreq("POST", f"/api/items/{iid}/answer", json.dumps({"choices": ["o1", "o2"]}).encode(),
                    {"Content-Type": "application/json"})
     check(st == 400, "single-select rejects two choices")
     data, ct = multipart([("choice", "o1"), ("text", "Go with alpha.")],
                          [("file", "../../etc/answer.txt", b"owner file", "text/plain")])
-    st, _, b = req("POST", f"/api/items/{iid}/answer", data, {"Content-Type": ct})
+    st, _, b = oreq("POST", f"/api/items/{iid}/answer", data, {"Content-Type": ct})
     check(st == 201, "answer accepted")
-    st, _, _ = req("POST", f"/api/items/{iid}/comments",
+    st, _, _ = oreq("POST", f"/api/items/{iid}/comments",
                    json.dumps({"body": "owner reply", "author": "owner"}).encode(),
                    {"Content-Type": "application/json"})
     check(st == 201, "owner comment accepted")
-    st, _, b = req("GET", f"/api/items/{iid}?view=owner")
+    st, _, b = oreq("GET", f"/api/items/{iid}?view=owner")
     it = json.loads(b)
     check(it["status"] == "answered", "status -> answered")
     check("prev_owner_seen" in it, "owner view reports the previous visit")
@@ -217,7 +229,7 @@ def main():
 
     print("close / reopen")
     rd("close", str(iid), "--comment", "thanks")
-    st, _, _ = req("POST", f"/api/items/{iid}/reopen", b"{}", {"Content-Type": "application/json"})
+    st, _, _ = oreq("POST", f"/api/items/{iid}/reopen", b"{}", {"Content-Type": "application/json"})
     ch3 = json.loads(rd("changes", "--since", ch["now"]))
     check(any(e["kind"] == "reopened" and e["item_id"] == iid for e in ch3["events"]), "owner reopen shows in changes")
 
@@ -234,9 +246,14 @@ def main():
     v2(iid, t0)
 
 
-def jpost(path, obj):
-    st, _, b = req("POST", path, json.dumps(obj).encode(), {"Content-Type": "application/json"})
+def jpost(path, obj, headers=None):
+    st, _, b = req("POST", path, json.dumps(obj).encode(), dict({"Content-Type": "application/json"},
+                                                                **(headers or {})))
     return st, json.loads(b or b"null")
+
+
+def ojpost(path, obj):
+    return jpost(path, obj, OWNER)
 
 
 def v2(iid, t0):
@@ -336,7 +353,7 @@ def v2(iid, t0):
     data, ct = multipart([("title", "[smoke test] request"), ("project", "smoke2"), ("priority", "whenever"),
                           ("body", f"Please do X after D-{b}."), ("blocked_by", f"D-{b}")],
                          [("file", "spec.md", b"# spec", "text/markdown")])
-    st, _, body = req("POST", "/api/requests", data, {"Content-Type": ct})
+    st, _, body = oreq("POST", "/api/requests", data, {"Content-Type": ct})
     w = json.loads(body)
     check(st == 201 and w["kind"] == "workstream" and w["author"] == "owner" and w["status"] == "requested",
           "owner request stored as kind=workstream, status=requested")
@@ -355,22 +372,22 @@ def v2(iid, t0):
     check(it["status"] == "in_progress" and it["comments"][-1]["body"] == "on it", "claim -> in_progress + note")
     check("request" in rd("list", "--status", "requests"), "rd list --status requests shows it")
     rd("close", str(w["id"]))
-    st, it = jpost(f"/api/items/{w['id']}/reopen", {})
+    st, it = ojpost(f"/api/items/{w['id']}/reopen", {})
     check(it["status"] == "requested", "owner reopen of a request -> requested")
 
     print("pasted images on comments / answers")
     t1 = json.loads(req("GET", "/healthz")[2])["now"]
     data, ct = multipart([("body", f"Screenshot for D-{b}"), ("author", "owner")],
                          [("file", "image.png", png(), "image/png"), ("file", "pasted-2.png", png(4, 4), "image/png")])
-    st, _, body = req("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
+    st, _, body = oreq("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
     c = json.loads(body)
     check(st == 201 and len(c["attachments"]) == 2 and all(x["comment_id"] == c["id"] for x in c["attachments"]),
           "multipart comment stores its images tied to the comment")
     data, ct = multipart([("author", "owner")], [("file", "only.png", png(), "image/png")])
-    st, _, _ = req("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
+    st, _, _ = oreq("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
     check(st == 201, "image-only comment accepted")
     data, ct = multipart([("author", "owner")], [("file", f"f{i}.png", png(2, 2), "image/png") for i in range(21)])
-    st, _, _ = req("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
+    st, _, _ = oreq("POST", f"/api/items/{b}/comments", data, {"Content-Type": ct})
     check(st == 400, "more than 20 files in one message refused")
     ch = json.loads(rd("changes", "--since", t1))
     cm = [x for x in ch["comments"] if x["id"] == c["id"]]
@@ -384,7 +401,7 @@ def v2(iid, t0):
           "item JSON: comment carries its attachments")
     data, ct = multipart([("text", "two files")], [("file", "a.png", png(), "image/png"),
                                                    ("file", "b.txt", b"hi", "text/plain")])
-    st, _, _ = req("POST", f"/api/items/{b}/answer", data, {"Content-Type": ct})
+    st, _, _ = oreq("POST", f"/api/items/{b}/answer", data, {"Content-Type": ct})
     it = json.loads(rd("show", str(b), "--json"))
     check(st == 201 and len([x for x in it["attachments"] if x["answer_id"]]) == 2, "answer keeps every file")
 
@@ -408,32 +425,32 @@ def queue_tests():
     check([x["id"] for x in q["items"]] == [bl["id"], a["id"], w["id"]], "queue order: priority, then oldest")
     check([x["id"] for x in q["waiting"]] == [held["id"]], "item with an open blocker is in `waiting`, not the queue")
     check(all(x["reason"] == "answer" for x in q["items"]), "reason=answer for unanswered decisions")
-    st, s1 = jpost(f"/api/items/{bl['id']}/snooze", {})
+    st, s1 = ojpost(f"/api/items/{bl['id']}/snooze", {})
     q = json.loads(req("GET", f"/api/queue?project={proj}")[2])
     check(q["items"][-1]["id"] == bl["id"] and q["items"][-1]["snoozed_at"], "snoozed item moves to the back")
-    jpost(f"/api/items/{a['id']}/snooze", {})
+    ojpost(f"/api/items/{a['id']}/snooze", {})
     q = json.loads(req("GET", f"/api/queue?project={proj}")[2])
     check([x["id"] for x in q["items"]][-2:] == [bl["id"], a["id"]], "snoozed items ordered by snooze time")
-    jpost(f"/api/items/{a['id']}/snooze", {"snoozed_at": None})
+    ojpost(f"/api/items/{a['id']}/snooze", {"snoozed_at": None})
     t0 = json.loads(req("GET", "/healthz")[2])["now"]
-    st, ans = jpost(f"/api/items/{bl['id']}/answer", {"choices": ["o1"], "text": "go"})
+    st, ans = ojpost(f"/api/items/{bl['id']}/answer", {"choices": ["o1"], "text": "go"})
     it = json.loads(rd("show", str(bl["id"]), "--json"))
     check(it["status"] == "answered" and it["snoozed_at"] is None, "answering clears the snooze")
     q = json.loads(req("GET", f"/api/queue?project={proj}")[2])
     check(bl["id"] not in [x["id"] for x in q["items"]], "answered item leaves the queue")
-    st, it = jpost(f"/api/answers/{ans['id']}/retract", {"snoozed_at": s1["snoozed_at"]})
+    st, it = ojpost(f"/api/answers/{ans['id']}/retract", {"snoozed_at": s1["snoozed_at"]})
     check(st == 200 and it["status"] == "open" and not it["answers"] and it["snoozed_at"], "retract (undo) restores status + snooze")
     ch = json.loads(rd("changes", "--since", t0))
     check(not any(x["id"] == ans["id"] for x in ch["answers"]), "retracted answer is gone from rd changes")
     check(any(e["item_id"] == bl["id"] and e["kind"] == "retracted" for e in ch["events"]), "retraction reported as an event")
     check(not any(e["kind"] in ("snoozed", "answered") for e in ch["events"]), "snooze is not an event")
-    st, c = jpost(f"/api/items/{w['id']}/comments", {"body": "note", "author": "owner"})
-    st, _ = jpost(f"/api/comments/{c['id']}/retract", {})
+    st, c = ojpost(f"/api/items/{w['id']}/comments", {"body": "note", "author": "owner"})
+    st, _ = ojpost(f"/api/comments/{c['id']}/retract", {})
     check(st == 200, "owner comment retract")
     st, c2 = jpost(f"/api/items/{w['id']}/comments", {"body": "asst", "author": "assistant"})
-    st, _ = jpost(f"/api/comments/{c2['id']}/retract", {})
+    st, _ = ojpost(f"/api/comments/{c2['id']}/retract", {})
     check(st == 403, "assistant comments cannot be retracted by the owner endpoint")
-    req("GET", f"/api/items/{w['id']}?view=owner")
+    oreq("GET", f"/api/items/{w['id']}?view=owner")
     q = json.loads(req("GET", f"/api/queue?project={proj}")[2])
     check(w["id"] in [x["id"] for x in q["items"]], "unanswered decision stays queued after being seen")
     cnt = json.loads(req("GET", "/api/queue?count=1")[2])
@@ -443,13 +460,13 @@ def queue_tests():
     # answered, then the assistant is still working on it: stays out of the queue
     pa = mk("[smoke] q processing", priority="soon", options=[{"label": "X"}])
     created.append(pa["id"])
-    jpost(f"/api/items/{pa['id']}/answer", {"choices": ["o1"], "text": "go"})
+    ojpost(f"/api/items/{pa['id']}/answer", {"choices": ["o1"], "text": "go"})
     rd("comment", str(pa["id"]), "--body", "started on it")
     inq = lambda: pa["id"] in [x["id"] for x in json.loads(req("GET", f"/api/queue?project={proj}")[2])["items"]]  # noqa: E731
     check(not inq(), "answered item stays out while the assistant works on it")
     rd("reopen", str(pa["id"]), "--comment", "follow-up question")
     check(inq(), "reopened (follow-up) answered item returns to the queue")
-    jpost(f"/api/items/{pa['id']}/comments", {"body": "prose answer", "author": "owner"})
+    ojpost(f"/api/items/{pa['id']}/comments", {"body": "prose answer", "author": "owner"})
     check(not inq(), "a prose reply also takes it out of the queue")
     todo_tests()
 
@@ -482,9 +499,9 @@ def todo_tests():
     check(dep in [x["id"] for x in q["waiting"]], "item blocked by an open todo is waiting")
     todos = json.loads(req("GET", f"/api/todos?project={proj}")[2])
     check([x["id"] for x in todos["open"]] == [t2, t1] and todos["count"] == 2, "/api/todos open list, ordered")
-    st, _ = jpost(f"/api/items/{dep}/done", {})
+    st, _ = ojpost(f"/api/items/{dep}/done", {})
     check(st == 400, "done is only for todos")
-    st, d = jpost(f"/api/items/{t1}/done", {"comment": "did it"})
+    st, d = ojpost(f"/api/items/{t1}/done", {"comment": "did it"})
     check(st == 200 and d["status"] == "done", "owner marks done (with a note)")
     lst = json.loads(rd("list", "--project", proj, "--status", "all", "--json"))
     check({x["id"]: x for x in lst["items"]}[dep]["open_blockers"] == [], "a done todo no longer blocks")
@@ -493,7 +510,7 @@ def todo_tests():
     check(td and td[0]["note"] == "did it" and td[0]["project"] == proj, "rd changes: todos_done with the note")
     check(not any(e["kind"] == "done" for e in ch["events"]), "done is reported in todos_done, not events")
     t_mid = ch["now"]
-    st, d = jpost(f"/api/items/{t1}/reopen", {})
+    st, d = ojpost(f"/api/items/{t1}/reopen", {})
     check(d["status"] == "open", "owner reopens a todo -> open")
     ch = json.loads(rd("changes", "--since", t_mid))
     check(any(e["item_id"] == t1 and e["kind"] == "reopened" and e["item_kind"] == "todo" for e in ch["events"]),
@@ -509,7 +526,7 @@ def todo_tests():
     o = rd("new", "--title", "[smoke] TODO: owner does X", "--project", proj, "--option", "I'll do it|ok|recommended")
     cv = int(o.split()[1].lstrip("#"))
     created.append(cv)
-    jpost(f"/api/items/{cv}/answer", {"choices": ["o1"], "text": "will do"})
+    ojpost(f"/api/items/{cv}/answer", {"choices": ["o1"], "text": "will do"})
     rd("comment", str(cv), "--body", "thanks")
     o = rd("convert", str(cv), "--kind", "todo", "--title", "[smoke] Do X")
     it = json.loads(rd("show", str(cv), "--json"))
@@ -518,6 +535,164 @@ def todo_tests():
     check(any(e["kind"] == "converted" and "decision -> todo" in e["detail"] for e in it["events"]), "conversion event")
     logs = [f for f in os.listdir(DATA) if f.startswith("conversions-")]
     check(bool(logs), "conversion log written (<data>/conversions-<date>.log)")
+    auth_tests()
+
+
+def rd_fails(*args):
+    r = subprocess.run([sys.executable, RD, *args], capture_output=True, text=True)
+    return r.returncode != 0, r.stderr
+
+
+def auth_tests():
+    """Owner credential, sign-in link + cookie, CSRF, agents can't act as the owner,
+    options locked once the owner has answered."""
+    print("owner credential files")
+    tok_path, link_path = os.path.join(DATA, "owner-token"), os.path.join(DATA, "login-link.txt")
+    check(os.stat(tok_path).st_mode & 0o777 == 0o600, "owner-token is mode 0600")
+    check(os.stat(link_path).st_mode & 0o777 == 0o600, "login-link.txt is mode 0600")
+    token = open(tok_path).read().strip()
+    link = open(link_path).read().strip()
+    check(link.startswith(BASE + "/login?code=") and token not in link, "login link is a one-time code, not the token")
+    log = open(os.path.join(TMP, "server.log")).read()
+    check(token not in log and link.split("code=")[1] not in log and link_path in log,
+          "server log names the link file but never prints the token or the code")
+    rd_src = open(RD).read()
+    check("owner-token" not in rd_src and "RD_OWNER_TOKEN" not in rd_src and "Authorization" not in rd_src,
+          "rd never reads or sends the owner token")
+
+    print("unauthenticated owner actions are refused")
+    proj = "smokeauth"
+    o = rd("new", "--title", "[smoke] auth", "--project", proj, "--option", "A|first|recommended", "--option", "B")
+    iid = int(o.split()[1].lstrip("#"))
+    created.append(iid)
+    o = rd("todo", "--title", "[smoke] auth todo", "--project", proj)
+    tid = int(o.split()[1].lstrip("#"))
+    created.append(tid)
+    J = {"Content-Type": "application/json"}
+    attempts = [
+        ("answer", "POST", f"/api/items/{iid}/answer", {"choices": ["o1"]}),
+        ("owner comment", "POST", f"/api/items/{iid}/comments", {"body": "I am the owner", "author": "owner"}),
+        ("workstream request", "POST", "/api/requests", {"title": "[smoke] forged request"}),
+        ("snooze", "POST", f"/api/items/{iid}/snooze", {}),
+        ("owner close", "POST", f"/api/items/{iid}/close?author=owner", {}),
+        ("owner link", "POST", "/api/links", {"src": iid, "dst": tid, "author": "owner"}),
+        ("owner attachment", "POST", f"/api/items/{iid}/attachments?author=owner", {"url": "https://example.com/"}),
+        ("item created as owner", "POST", "/api/items", {"title": "[smoke] forged", "author": "owner"}),
+        ("update as owner", "PATCH", f"/api/items/{iid}", {"title": "forged", "author": "owner"}),
+        ("convert as owner", "POST", f"/api/items/{iid}/convert", {"kind": "todo", "author": "owner"}),
+        ("reopen as owner", "POST", f"/api/items/{iid}/reopen?author=owner", {}),
+        ("done as owner", "POST", f"/api/items/{tid}/done?author=owner", {}),
+    ]
+    for name, method, path, body in attempts:
+        st, _, b = req(method, path, json.dumps(body).encode(), J)
+        check(st == 401 and "sign-in" in json.loads(b)["error"], f"{name} without the owner credential -> 401")
+    data, ct = multipart([("choice", "o1"), ("text", "forged")], [])
+    check(req("POST", f"/api/items/{iid}/answer", data, {"Content-Type": ct})[0] == 401, "multipart answer -> 401")
+    data, ct = multipart([("body", "forged"), ("author", "owner")], [("file", "x.png", png(), "image/png")])
+    check(req("POST", f"/api/items/{iid}/comments", data, {"Content-Type": ct})[0] == 401,
+          "multipart owner comment -> 401")
+    st, ans = ojpost(f"/api/items/{iid}/answer", {"choices": ["o2"], "text": "B"})
+    check(st == 201, "the same answer with the owner credential -> 201")
+    check(req("POST", f"/api/answers/{ans['id']}/retract", b"{}", J)[0] == 401, "retract answer -> 401")
+    st, c = ojpost(f"/api/items/{iid}/comments", {"body": "owner note", "author": "owner"})
+    check(req("POST", f"/api/comments/{c['id']}/retract", b"{}", J)[0] == 401, "retract comment -> 401")
+    st, _, _ = req("POST", f"/api/items/{iid}/answer", b'{"choices":["o1"]}',
+                   dict(J, Authorization="Bearer not-the-token"))
+    check(st == 401, "a wrong bearer token -> 401")
+    it = json.loads(rd("show", str(iid), "--json"))
+    check(len(it["answers"]) == 1 and it["title"] == "[smoke] auth" and it["kind"] == "decision"
+          and not it["snoozed_at"] and not it["blocks"]
+          and [x["body"] for x in it["comments"] if x["author"] == "owner"] == ["owner note"],
+          "refused requests changed nothing")
+    req("GET", f"/api/items/{tid}?view=owner")
+    check(json.loads(rd("show", str(tid), "--json"))["owner_seen"] is None,
+          "?view=owner without the credential does not mark the item seen")
+
+    print("agents act as the agent")
+    t0 = json.loads(req("GET", "/healthz")[2])["now"]
+    rd("comment", str(iid), "--body", "agent note")
+    st, c = jpost(f"/api/items/{iid}/comments", {"body": "no author"})
+    check(st == 201 and c["author"] == "assistant", "a comment with no author is the agent's")
+    st, it = jpost(f"/api/items/{tid}/done", {})
+    check(st == 200 and it["events"][-1]["actor"] == "assistant", "done without the credential acts as the agent")
+    st, it = jpost(f"/api/items/{tid}/reopen", {})
+    check(st == 200 and it["events"][-1]["actor"] == "assistant", "reopen without the credential acts as the agent")
+    ch = json.loads(rd("changes", "--since", t0))
+    check(not ch["comments"] and not ch["todos_done"] and not ch["events"] and not ch["answers"],
+          "nothing an agent did shows up as the owner's in rd changes")
+
+    print("options are locked once the owner has answered")
+    for args in (["--option", "C|new"], ["--clear-options"], ["--multi", "yes"]):
+        failed, err = rd_fails("update", str(iid), *args)
+        check(failed and "locked" in err and "rd reopen" in err, f"rd update {args[0]} after an answer is refused")
+    st, _ = jpost(f"/api/items/{iid}/update", {"options": [{"label": "Z"}]})
+    check(st == 409, "PATCH options over the API -> 409")
+    it = json.loads(rd("show", str(iid), "--json"))
+    check([o["label"] for o in it["options"]] == ["A", "B"] and not it["multi"], "options and multi unchanged")
+    rd("update", str(iid), "--title", "[smoke] auth (retitled)", "--priority", "blocking")
+    rd("reopen", str(iid), "--comment", "Follow-up: B for both?")
+    rd("close", str(iid), "--comment", "done")
+    it = json.loads(rd("show", str(iid), "--json"))
+    check(it["status"] == "closed" and it["title"] == "[smoke] auth (retitled)",
+          "the agent can still retitle, comment, reopen and close")
+    o = rd("new", "--title", "[smoke] auth unanswered", "--project", proj, "--option", "X")
+    un = int(o.split()[1].lstrip("#"))
+    created.append(un)
+    rd("update", str(un), "--option", "X|x", "--option", "Y", "--multi", "yes")
+    check(len(json.loads(rd("show", str(un), "--json"))["options"]) == 2, "options of an unanswered item can change")
+
+    print("sign-in link, cookie and CSRF")
+    st, _, _ = req("GET", "/login?code=wrong")
+    check(st == 403, "a wrong sign-in code -> 403")
+
+    def login(headers=None):
+        code = open(link_path).read().strip().split("code=")[1]
+        rq = urllib.request.Request(BASE + "/login?code=" + code, headers=headers or {})
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        try:
+            urllib.request.build_opener(NoRedirect).open(rq, timeout=10)
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), code
+        raise AssertionError("login did not redirect")
+    st, h, code = login()
+    cookie = h.get("Set-Cookie", "")
+    check(st == 303 and h.get("Location") == "/", "the sign-in link redirects to the desk")
+    check(cookie.startswith("rd_owner=") and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+          and "Path=/" in cookie and "Secure" not in cookie,
+          "sets an HttpOnly, SameSite=Strict cookie (no Secure on http)")
+    check(req("GET", "/login?code=" + code)[0] == 403, "the link works once")
+    check(open(link_path).read().strip().split("code=")[1] != code, "login-link.txt now holds a fresh link")
+    sess = {"Cookie": "other=1; " + cookie.split(";")[0] + "; theme=\"dark mode\""}
+    check(json.loads(req("GET", "/api/session", None, sess)[2])["owner"] is True, "/api/session: owner with the cookie")
+    check(json.loads(req("GET", "/api/session")[2])["owner"] is False, "/api/session: not owner without it")
+    o = rd("new", "--title", "[smoke] auth cookie", "--project", proj, "--option", "Yes")
+    ck = int(o.split()[1].lstrip("#"))
+    created.append(ck)
+    body = json.dumps({"choices": ["o1"]}).encode()
+    st, _, b = req("POST", f"/api/items/{ck}/answer", body, dict(J, **sess))
+    check(st == 403 and "cross-origin" in json.loads(b)["error"], "cookie without Origin/Referer -> 403")
+    st, _, _ = req("POST", f"/api/items/{ck}/answer", body, dict(J, Origin="http://evil.example", **sess))
+    check(st == 403, "cookie from another origin -> 403")
+    st, _, _ = req("POST", f"/api/items/{ck}/answer", body,
+                   dict(J, Referer="http://evil.example/" + BASE.split("//")[1], **sess))
+    check(st == 403, "cookie with a foreign Referer -> 403")
+    st, _, _ = req("POST", f"/api/items/{ck}/answer", body, dict(J, Origin=BASE, **sess))
+    check(st == 201, "cookie + same Origin -> answer accepted")
+    st, _, b = req("POST", f"/api/items/{ck}/comments", json.dumps({"body": "hi", "author": "owner"}).encode(),
+                   dict(J, Referer=BASE + f"/item/{ck}", **sess))
+    check(st == 201 and json.loads(b)["author"] == "owner", "cookie + same-origin Referer -> owner comment")
+    st, _, _ = req("GET", f"/api/items/{ck}?view=owner", None, sess)
+    check(json.loads(rd("show", str(ck), "--json"))["owner_seen"], "?view=owner with the cookie marks it seen")
+    bad = {"Cookie": "rd_owner=" + "0" * 64}
+    check(req("POST", f"/api/items/{ck}/answer", body, dict(J, Origin=BASE, **bad))[0] == 401,
+          "a forged cookie -> 401")
+    st, h, _ = login({"X-Forwarded-Proto": "https"})
+    check(st == 303 and "Secure" in h.get("Set-Cookie", ""), "behind an https proxy the cookie is Secure")
+    st, h, _ = req("POST", "/logout", b"", dict(Origin=BASE, **sess))
+    check(st == 204 and "Max-Age=0" in h.get("Set-Cookie", ""), "/logout clears the cookie")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-const { launch, png, client } = require("./lib");
+const { launch, png, client, ownerContext } = require("./lib");
 // Browser test for pasting / dropping images into a reply: node paste_test.js BASE [shotdir]
 // Seeds its own item and deletes it afterwards.
 const ok = (c, m) => { console.log((c ? "  ok: " : "  FAIL: ") + m); if (!c) process.exitCode = 1; };
@@ -23,7 +23,7 @@ const ok = (c, m) => { console.log((c ? "  ok: " : "  FAIL: ") + m); if (!c) pro
   let p_;
   for (const [sz, vp] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }]]) {
     console.log(sz);
-    const p = p_ = await (await b.newContext({ viewport: { width: vp.width, height: vp.height }, isMobile: !!vp.isMobile, hasTouch: !!vp.hasTouch, deviceScaleFactor: vp.deviceScaleFactor || 1 })).newPage();
+    const p = p_ = await (await ownerContext(b, B, { viewport: { width: vp.width, height: vp.height }, isMobile: !!vp.isMobile, hasTouch: !!vp.hasTouch, deviceScaleFactor: vp.deviceScaleFactor || 1 })).newPage();
     p.on("pageerror", (e) => console.log("pageerror", e.message));
     p.on("console", (m) => { if (m.type() === "error") console.log("console", m.text()); });
     await p.goto(B + "/item/" + iid, { waitUntil: "networkidle" });

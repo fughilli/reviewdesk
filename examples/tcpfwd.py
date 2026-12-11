@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Optional helper: expose a localhost-only Review Desk on one other interface.
 
-The desk binds 127.0.0.1 by default and has no authentication. If you reach it
-over a private network that already authenticates and encrypts traffic (a VPN,
+The desk binds 127.0.0.1 by default and speaks plain HTTP. Anyone who can reach
+it can read every item and act as an agent (owner actions need the owner
+sign-in, but its cookie travels unencrypted). If you reach it over a private
+network that already authenticates and encrypts traffic (a VPN,
 a WireGuard or Tailscale-style overlay, an SSH tunnel endpoint), this forwards
 TCP connections from that interface's address to the desk on 127.0.0.1.
 
     python3 examples/tcpfwd.py --listen 10.8.0.5:8471 --target 127.0.0.1:8471
 
 Bind a specific private address, never 0.0.0.0: anyone who can reach the listen
-address can read and answer every item. On an untrusted network, use a reverse
-proxy with authentication and TLS instead.
+address can read every item and post as an agent. On an untrusted network, use a
+reverse proxy with authentication and TLS instead.
 """
 import argparse
 import asyncio
