@@ -521,7 +521,7 @@
     if (opts.confirm && isWs) html += '<div class="confirm"><strong>✓ ' + esc(opts.confirm) + "</strong></div>";
 
     html += '<div class="md body">' + (it.body ? MD.render(it.body) : '<p class="muted">(no description)</p>') + "</div>";
-    if (itemAtts.length) html += '<section class="atts"><h2>Attachments</h2>' + renderAtts(itemAtts, isNew, newTag) + "</section>";
+    if (itemAtts.length) html += '<section class="atts"><h2>Attachments</h2>' + renderAtts(itemAtts, isNew, newTag, it.attachments) + "</section>";
 
     if (it.blocks.length || it.blocked_by.length) {
       html += '<section class="rel"><h2>Blocking</h2>';
@@ -592,7 +592,7 @@
     html += it.comments.map((c) => '<div class="comment ' + c.author + (isNew(c.created, c.author) ? " new" : "") + '">' +
       '<div class="ch"><strong>' + (c.author === "owner" ? "You" : "Assistant") + "</strong> " + timeEl(c.created) + newTag(c.created, c.author) + "</div>" +
       (c.body ? '<div class="md">' + MD.render(c.body) + "</div>" : "") +
-      (c.attachments && c.attachments.length ? '<div class="catts">' + renderAtts(c.attachments, () => false, () => "") + "</div>" : "") + "</div>").join("");
+      (c.attachments && c.attachments.length ? '<div class="catts">' + renderAtts(c.attachments, () => false, () => "", it.attachments) + "</div>" : "") + "</div>").join("");
     html += '<form id="cmt-form"><label class="fl" for="cmt-text">Reply</label><textarea id="cmt-text" rows="3" placeholder="Ask a follow-up or add context. Paste or drop images. Ctrl+Enter to send."></textarea>' +
       '<div class="formrow"><span class="cpickhost" id="cmt-pick"></span><button type="submit" id="cmt-submit"' + (isWs ? ' class="primary"' : "") + ">Post comment</button></div></form></section>";
 
@@ -664,13 +664,31 @@
     if (a.choices.length) h += '<ul class="picked">' + a.choices.map((k) => "<li>✓ " + esc(opts[k] || k) + "</li>").join("") + "</ul>";
     if (a.text) h += '<div class="md">' + MD.render(a.text) + "</div>";
     const files = it.attachments.filter((x) => x.answer_id === a.id);
-    if (files.length) h += renderAtts(files, () => false, () => "");
+    if (files.length) h += renderAtts(files, () => false, () => "", it.attachments);
     return h;
   }
 
-  function renderAtts(atts, isNew, newTag) {
+  // Owner markups (markup_of = the image they were drawn on) are listed as small
+  // thumbnails under the image they started from, wherever that image is shown.
+  function markupRoot(a, byId) {
+    let r = a;
+    for (let n = 0; r.markup_of && byId[r.markup_of] && n < 50; n++) r = byId[r.markup_of];
+    return r;
+  }
+  function renderAtts(atts, isNew, newTag, all) {
+    all = all || atts;
+    const byId = Object.fromEntries(all.map((a) => [a.id, a]));
     const links = atts.filter((a) => a.kind === "link");
-    const imgs = atts.filter((a) => a.kind === "file" && a.render === "image");
+    const imgs = atts.filter((a) => a.kind === "file" && a.render === "image" && markupRoot(a, byId) === a);
+    const markupsOf = (a) => all.filter((m) => m.markup_of && m !== a && markupRoot(m, byId) === a);
+    const mkups = (a) => {
+      const ms = markupsOf(a);
+      if (!ms.length) return "";
+      return '<div class="mkups"><span class="mklabel">' + (ms.length === 1 ? "1 markup" : ms.length + " markups") + "</span>" +
+        ms.map((m) => '<button type="button" class="thumb' + (isNew(m.created, m.author) ? " new" : "") + '" data-id="' + m.id + '" title="' +
+          esc(m.label + (m.note && !m.label.includes(m.note) ? ": " + m.note : "")) + '" aria-label="Open ' + esc(m.label) + '"><img src="' + esc(m.href) +
+          '" alt="' + esc(m.label) + '" loading="lazy"></button>').join("") + "</div>";
+    };
     const files = atts.filter((a) => a.kind === "file" && a.render !== "image");
     let h = "";
     if (links.length) h += '<div class="links">' + links.map((a) => {
@@ -681,7 +699,7 @@
     }).join("") + "</div>";
     if (imgs.length) h += '<div class="imgs">' + imgs.map((a) =>
       '<figure class="' + (isNew(a.created, a.author) ? "new" : "") + '"><button type="button" class="thumb" data-id="' + a.id + '" data-src="' + esc(a.href) + '" data-cap="' + esc(a.label) + '" aria-label="Enlarge ' + esc(a.label) + '"><img src="' + esc(a.href) + '" alt="' + esc(a.label) + '" loading="lazy"></button>' +
-      "<figcaption>" + esc(a.label) + newTag(a.created, a.author) + ' <a href="' + esc(a.href) + '" download>download</a></figcaption></figure>').join("") + "</div>";
+      "<figcaption>" + esc(a.label) + newTag(a.created, a.author) + ' <a href="' + esc(a.href) + '" download>download</a></figcaption>' + mkups(a) + "</figure>").join("") + "</div>";
     if (files.length) h += '<ul class="files">' + files.map((a) => {
       let extra = "";
       if (a.render === "markdown" || a.render === "text") extra = ' <button type="button" class="link toggle-view" data-id="' + a.id + '" data-href="' + esc(a.href) + '" data-render="' + a.render + '">view</button>';
@@ -701,14 +719,46 @@
     el.scrollIntoView({ block: "center" });
   }
 
+  // The image viewer's list for an item: every image attachment, each followed by
+  // the owner's markups of it. Markup saves refresh the page or card behind the viewer.
+  function viewerImages(it) {
+    const all = it.attachments.filter((a) => a.kind === "file" && a.render === "image");
+    const byId = Object.fromEntries(all.map((a) => [a.id, a]));
+    const out = [];
+    all.filter((a) => markupRoot(a, byId) === a).forEach((root) => {
+      [root].concat(all.filter((m) => m !== root && markupRoot(m, byId) === root)).forEach((a) => {
+        const src = a.markup_of ? byId[a.markup_of] : null;
+        out.push({ id: a.id, href: a.href, label: a.label, item: it.id, markupOf: src ? src.id : null, srcHref: src ? src.href : null });
+      });
+    });
+    return out;
+  }
+  function openViewer(it, id) {
+    const images = viewerImages(it);
+    const i = images.findIndex((x) => x.id === id);
+    if (i >= 0) Viewer.open(images, i, { onSaved: markupSaved, onAuth: () => showSignin(true) });
+    return i >= 0;
+  }
+  async function markupSaved(m) {
+    toast("Markup saved");
+    try {
+      if (state.view === "item" && state.item && state.item.id === m.item_id) {
+        await showItem(m.item_id, { noMarkSeen: true, keepPrevSeen: true });
+      } else if (state.view === "queue" && Q.item && Q.item.id === m.item_id) {
+        Q.cache.delete(m.item_id);
+        const it = await loadItem(m.item_id, false);
+        const box = $(".qatts");
+        if (Q.item.id !== it.id || !box) return;
+        Q.item = it;
+        box.innerHTML = renderAtts(it.attachments.filter((a) => a.answer_id == null && a.comment_id == null), () => false, () => "", it.attachments);
+        $$(".thumb", $("#q-form")).forEach((b) => (b.onclick = () => openViewer(it, +b.dataset.id)));
+      }
+    } catch (e) { /* the page catches up on its next refresh */ }
+  }
+
   function wireItem(it) {
-    // image viewer: every image attachment of the item, in attachment order
-    const images = it.attachments.filter((a) => a.kind === "file" && a.render === "image")
-      .map((a) => ({ id: a.id, href: a.href, label: a.label }));
-    const openAtt = (id) => {
-      const i = images.findIndex((x) => x.id === id);
-      if (i >= 0) Viewer.open(images, i);
-    };
+    const openAtt = (id) => openViewer(it, id);
+    const images = viewerImages(it);
     $$(".thumb", main).forEach((b) => (b.onclick = () => openAtt(+b.dataset.id)));
     $$("img.md-img", main).forEach((im) => {
       const m = (im.getAttribute("src") || "").match(/^\/files\/(\d+)\//);
@@ -718,7 +768,7 @@
       }
     });
     const hm = location.hash.match(/^#att-(\d+)$/);
-    if (hm) openAtt(+hm[1]);
+    if (hm && !Viewer.isOpen()) openAtt(+hm[1]);
     $$(".toggle-view", main).forEach((b) => (b.onclick = async () => {
       const box = $("#fv-" + b.dataset.id);
       if (!box.hidden) { box.hidden = true; box.innerHTML = ""; return; }
@@ -1025,12 +1075,12 @@
       '<span class="meta">' + dref(it.id) + " · opened " + timeEl(it.created) + (it.updated !== it.created ? " · updated " + timeEl(it.updated) : "") + "</span></div>";
     h += '<div class="qbody md" id="qbody">' + (it.body ? MD.render(it.body) : '<p class="muted">(no description)</p>') + "</div>" +
       '<button type="button" class="link qmore" id="qmore" hidden>Show more</button>';
-    if (itemAtts.length) h += '<div class="qatts">' + renderAtts(itemAtts, () => false, () => "") + "</div>";
+    if (itemAtts.length) h += '<div class="qatts">' + renderAtts(itemAtts, () => false, () => "", it.attachments) + "</div>";
     if (prs.length) h += '<p class="qprs">' + prs.map((x) => '<a class="ref ref-x" href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer">' + esc(x.type === "pr" ? "PR " + x.label : x.label) + " ↗</a>").join("") + "</p>";
     if (asst.length) {
       h += '<div class="qcomments"><h3>Latest from the assistant</h3>' + asst.map((c) => '<div class="comment assistant"><div class="ch"><strong>Assistant</strong> ' + timeEl(c.created) + "</div>" +
         (c.body ? '<div class="md">' + MD.render(c.body) + "</div>" : "") +
-        (c.attachments && c.attachments.length ? '<div class="catts">' + renderAtts(c.attachments, () => false, () => "") + "</div>" : "") + "</div>").join("") + "</div>";
+        (c.attachments && c.attachments.length ? '<div class="catts">' + renderAtts(c.attachments, () => false, () => "", it.attachments) + "</div>" : "") + "</div>").join("") + "</div>";
     }
     if (last) {
       const lab = Object.fromEntries(opts.map((o) => [o.key, o.label]));
@@ -1070,8 +1120,7 @@
     const no = $("#q-noteonly");
     if (no) no.onclick = () => submitCard("note");
     // image viewer over every image of the item
-    const images = it.attachments.filter((a) => a.kind === "file" && a.render === "image").map((a) => ({ id: a.id, href: a.href, label: a.label }));
-    $$(".thumb", card).forEach((b) => (b.onclick = () => { const i = images.findIndex((x) => x.id === +b.dataset.id); if (i >= 0) Viewer.open(images, i); }));
+    $$(".thumb", card).forEach((b) => (b.onclick = () => openViewer(it, +b.dataset.id)));
     wireSwipe(card);
     // warm the next card
     const nx = Q.list[Q.pos + 1];

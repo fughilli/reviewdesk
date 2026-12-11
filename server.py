@@ -16,13 +16,16 @@ import argparse
 import email.parser
 import email.policy
 import hmac
+import io
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -64,7 +67,7 @@ DUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STATUS_ALIASES = {"requests": ["requested", "in_progress"],
                   "active": ["open", "answered", "requested", "in_progress"],
                   "finished": ["closed", "done"]}
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 RETRACT_WINDOW_S = 600  # owner may undo an answer/comment for 10 minutes
 MAX_FILES_PER_MESSAGE = 20
 
@@ -344,7 +347,10 @@ CREATE TABLE IF NOT EXISTS attachments (
   content_type TEXT,
   render TEXT,                 -- image | markdown | html | text | file
   size INTEGER,
-  created TEXT NOT NULL
+  created TEXT NOT NULL,
+  markup_of INTEGER,           -- owner markup: the image attachment this PNG was drawn on
+  markup TEXT,                 -- owner markup: the vector JSON (shapes in image pixels)
+  note TEXT                    -- owner markup: the note sent with it
 );
 CREATE TABLE IF NOT EXISTS answers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,6 +471,11 @@ def migrate(conn):
             icols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
             if "snoozed_at" not in icols:
                 conn.execute("ALTER TABLE items ADD COLUMN snoozed_at TEXT")
+        if v < 6:
+            acols = {r[1] for r in conn.execute("PRAGMA table_info(attachments)")}
+            for col in ("markup_of INTEGER", "markup TEXT", "note TEXT"):
+                if col.split()[0] not in acols:
+                    conn.execute(f"ALTER TABLE attachments ADD COLUMN {col}")
         # v5: external references are rebuilt below from the current RD_* config
         # (the issue-tracker reference type is now called "issue").
         conn.execute("CREATE INDEX IF NOT EXISTS ix_items_project ON items(project)")
@@ -794,6 +805,8 @@ def att_dict(a):
         d["href"] = f"/files/{d['id']}/{quote(d['filename'])}"
         d["path"] = os.path.join(FILES, d["stored"])  # local file, for agents' tools
     d.pop("stored", None)
+    if d.pop("markup", None) is not None or d.get("markup_of"):
+        d["markup_href"] = f"/api/attachments/{d['id']}/markup"
     return d
 
 
@@ -1211,7 +1224,7 @@ def changes(h):
         events = []
         for e in conn.execute(
                 "SELECT * FROM events WHERE actor='owner'"
-                " AND kind NOT IN ('answered','commented','requested','done')"
+                " AND kind NOT IN ('answered','commented','requested','done','markup')"
                 " AND created>? AND created<=? ORDER BY created", (since, now)):
             d = dict(e)
             if (d["item_id"], d["created"]) in req_born:
@@ -1229,9 +1242,16 @@ def changes(h):
                                "priority": e["priority"], "due": e["due"], "done_at": e["created"],
                                "status_now": e["status"], "note": note[0] if note else "",
                                "url": f"/item/{e['item_id']}"})
+        markups = []
+        for a in conn.execute(
+                "SELECT * FROM attachments WHERE markup_of IS NOT NULL AND author='owner'"
+                " AND created>? AND created<=? ORDER BY created", (since, now)):
+            d = markup_summary(conn, a)
+            d.update(ctx(d["item_id"]))
+            markups.append(d)
         h.send_json({"since": since, "now": now, "answers": answers,
                      "comments": comments, "events": events, "requests": requests,
-                     "todos_done": todos_done})
+                     "todos_done": todos_done, "markups": markups})
     finally:
         conn.close()
 
@@ -1875,6 +1895,339 @@ def add_attachment(h, iid):
         finally:
             conn.close()
     h.send_json(att_dict(a), 201)
+
+
+# --- owner markup on image attachments --------------------------------------
+#
+# The owner draws on an image in the viewer (pen, line, arrow, rectangle,
+# ellipse, text). The drawing is kept twice, as one new attachment on the item:
+#   - the vector JSON (attachments.markup): shapes in the source image's pixel
+#     coordinates, plus author, time and note;
+#   - a flattened PNG (the attachment's file): the source image with the drawing
+#     burnt in. Rendered here with Pillow when it is installed and can read the
+#     source; otherwise the PNG the browser rendered from the same shapes is kept.
+# static/viewer.js draws the same shapes the same way (keep the two in step).
+
+MARKUP_TOOLS = ("pen", "line", "arrow", "rect", "ellipse", "text")
+MARKUP_MAX_SHAPES = 2000
+MARKUP_MAX_POINTS = 100_000
+MARKUP_MAX_PIXELS = 80_000_000      # larger sources are refused (memory)
+MARKUP_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+MARKUP_FONTS = (
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+)
+
+
+def arrow_head(x1, y1, x2, y2, width):
+    """(shaft end, head polygon) for an arrow from (x1,y1) to (x2,y2). Mirrors viewer.js."""
+    L = max(width * 4.0, 12.0)
+    d = math.hypot(x2 - x1, y2 - y1) or 1.0
+    L = min(L, d)
+    ux, uy = (x2 - x1) / d, (y2 - y1) / d
+    bx, by = x2 - ux * L, y2 - uy * L
+    hw = L * 0.5
+    return (bx + ux * 1.0, by + uy * 1.0), [(x2, y2), (bx - uy * hw, by + ux * hw), (bx + uy * hw, by - ux * hw)]
+
+
+def text_halo(size):
+    """Outward width of the white outline around markup text (px). Mirrors viewer.js."""
+    return max(1, round(size / 12))
+
+
+def _num(v, lo, hi, what):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"markup: {what} must be a number")
+    if not math.isfinite(f):
+        raise ApiError(400, f"markup: {what} must be finite")
+    return min(hi, max(lo, f))
+
+
+def clean_markup(raw, w, h):
+    """Validate the client's shapes; return the list we store (unknown keys dropped)."""
+    if not isinstance(raw, list) or not raw:
+        raise ApiError(400, "markup: draw something first (shapes is empty)")
+    if len(raw) > MARKUP_MAX_SHAPES:
+        raise ApiError(400, f"markup: at most {MARKUP_MAX_SHAPES} shapes")
+    span = max(w, h)
+    total = 0
+    out = []
+    for i, s in enumerate(raw):
+        if not isinstance(s, dict) or s.get("type") not in MARKUP_TOOLS:
+            raise ApiError(400, f"markup: shape {i}: type must be one of {', '.join(MARKUP_TOOLS)}")
+        t = s["type"]
+        color = str(s.get("color") or "")
+        if not MARKUP_COLOR_RE.match(color):
+            raise ApiError(400, f"markup: shape {i}: color must be #rrggbb")
+        pts = s.get("points")
+        if not isinstance(pts, list) or not pts:
+            raise ApiError(400, f"markup: shape {i}: points is required")
+        need = {"pen": None, "text": 1}.get(t, 2)
+        if need and len(pts) != need:
+            raise ApiError(400, f"markup: shape {i}: a {t} takes {need} point(s)")
+        total += len(pts)
+        if total > MARKUP_MAX_POINTS:
+            raise ApiError(400, f"markup: at most {MARKUP_MAX_POINTS} points in all")
+        clean_pts = []
+        for p in pts:
+            if not isinstance(p, (list, tuple)) or len(p) != 2:
+                raise ApiError(400, f"markup: shape {i}: each point is [x, y]")
+            clean_pts.append([round(_num(p[0], -span, 2 * span, "x"), 1),
+                              round(_num(p[1], -span, 2 * span, "y"), 1)])
+        d = {"type": t, "color": color.lower(), "points": clean_pts}
+        if t == "text":
+            text = str(s.get("text") or "").strip()
+            if not text:
+                raise ApiError(400, f"markup: shape {i}: text is empty")
+            d["text"] = text[:300]
+            d["size"] = round(_num(s.get("size", 24), 4, 2000, "size"), 1)
+        else:
+            d["width"] = round(_num(s.get("width", 4), 0.5, 500, "width"), 1)
+        out.append(d)
+    return out
+
+
+def png_size(data):
+    """(width, height) of a PNG, or None. Stdlib only."""
+    if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", data[16:24])
+
+
+def _pillow():
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # optional dependency
+        return Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+
+
+def _font(ImageFont, size):
+    for path in MARKUP_FONTS:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1
+        return ImageFont.load_default()
+
+
+def source_size(path):
+    """(w, h) of an image Pillow can read, else None."""
+    pil = _pillow()
+    if not pil:
+        return None
+    try:
+        with pil[0].open(path) as im:
+            return im.size
+    except Exception:  # noqa: BLE001  (SVG and anything else Pillow can't read)
+        return None
+
+
+def render_markup(src_path, shapes):
+    """The source image with the shapes burnt in, as PNG bytes; None without Pillow
+    or for a source Pillow can't read (the browser's PNG is used instead)."""
+    pil = _pillow()
+    if not pil:
+        return None
+    Image, ImageDraw, ImageFont = pil
+    try:
+        with Image.open(src_path) as im:
+            im.seek(0)
+            base = im.convert("RGBA")
+    except Exception:  # noqa: BLE001
+        return None
+    w, h = base.size
+    ss = 2 if w * h <= 16_000_000 else 1  # draw at 2x and downsample: antialiased edges
+    layer = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(layer)
+    S = lambda v: v * ss
+    P = lambda p: (p[0] * ss, p[1] * ss)
+
+    def dot(x, y, r, fill):
+        dr.ellipse([S(x) - S(r), S(y) - S(r), S(x) + S(r), S(y) + S(r)], fill=fill)
+
+    for s in shapes:
+        c = s["color"]
+        t = s["type"]
+        pts = s["points"]
+        if t == "text":
+            size = max(1, round(s["size"] * ss))
+            dr.text(P(pts[0]), s["text"], font=_font(ImageFont, size), fill=c, anchor="ls",
+                    stroke_width=text_halo(s["size"]) * ss, stroke_fill="#ffffff")
+            continue
+        wd = s["width"]
+        lw = max(1, round(S(wd)))
+        if t == "pen":
+            if len(pts) > 1:
+                dr.line([P(p) for p in pts], fill=c, width=lw, joint="curve")
+            for p in (pts[0], pts[-1]):
+                dot(p[0], p[1], wd / 2, c)
+        elif t in ("line", "arrow"):
+            (x1, y1), (x2, y2) = pts
+            if t == "arrow":
+                (ex, ey), head = arrow_head(x1, y1, x2, y2, wd)
+                dr.line([P((x1, y1)), P((ex, ey))], fill=c, width=lw)
+                dot(x1, y1, wd / 2, c)
+                dr.polygon([P(q) for q in head], fill=c)
+            else:
+                dr.line([P((x1, y1)), P((x2, y2))], fill=c, width=lw)
+                dot(x1, y1, wd / 2, c)
+                dot(x2, y2, wd / 2, c)
+        else:  # rect, ellipse: the stroke is centred on the outline, as in SVG
+            (x1, y1), (x2, y2) = pts
+            x0, x3, y0, y3 = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
+            box = [S(x0 - wd / 2), S(y0 - wd / 2), S(x3 + wd / 2), S(y3 + wd / 2)]
+            if t == "rect":
+                dr.rectangle(box, outline=c, width=lw)
+            else:
+                dr.ellipse(box, outline=c, width=lw)
+    if ss != 1:
+        layer = layer.resize((w, h), Image.LANCZOS)
+    out = Image.alpha_composite(base, layer)
+    buf = io.BytesIO()
+    out.save(buf, "PNG", optimize=False)
+    return buf.getvalue()
+
+
+def markup_summary(conn, a):
+    """What `rd markups` / `rd changes` report for one markup attachment row."""
+    d = att_dict(a)
+    src = conn.execute("SELECT * FROM attachments WHERE id=?", (a["markup_of"],)).fetchone()
+    try:
+        m = json.loads(a["markup"] or "{}")
+    except json.JSONDecodeError:
+        m = {}
+    return {"id": a["id"], "item_id": a["item_id"], "author": a["author"], "created": a["created"],
+            "note": a["note"] or "", "source_id": a["markup_of"],
+            "source": att_dict(src) if src else None,
+            "n_shapes": len(m.get("shapes") or []),
+            "tools": sorted({s.get("type") for s in m.get("shapes") or [] if isinstance(s, dict)}),
+            "rendered_by": m.get("rendered_by"),
+            "png": d, "json_href": d.get("markup_href")}
+
+
+@route("POST", r"/api/items/(\d+)/attachments/(\d+)/markups")
+def add_markup(h, iid, src_id):
+    """Owner: save a markup of image attachment <src_id>. Multipart with a `markup`
+    field (JSON {shapes: [...], width, height}), an optional `note`, and a `png` file
+    part (the browser's rendering, used when the server can't render it itself)."""
+    try:
+        require_owner(h)
+    except ApiError:
+        h.close_connection = True  # the (possibly large) body is not read
+        raise
+    iid, src_id = int(iid), int(src_id)
+    ctype = h.headers.get("Content-Type", "")
+    if ctype.startswith("multipart/form-data"):
+        fields, files = parse_multipart(ctype, h.read_body(MAX_UPLOAD + 2 * MAX_JSON))
+        raw_json = (fields.get("markup") or [""])[0]
+        note = (fields.get("note") or [""])[0]
+        client_png = next((data for name, _, data in files if name == "png"), None)
+    else:
+        b = h.json_body()
+        raw_json, note, client_png = json.dumps(b.get("markup") or {}), str(b.get("note") or ""), None
+    if len(raw_json) > MAX_JSON:
+        raise ApiError(413, "markup JSON exceeds 2 MB")
+    try:
+        mk = json.loads(raw_json or "{}")
+    except json.JSONDecodeError as e:
+        raise ApiError(400, f"markup: bad JSON: {e}")
+    if not isinstance(mk, dict):
+        raise ApiError(400, "markup must be a JSON object {shapes: [...]}")
+    note = note.strip()[:2000]
+    conn = db()
+    try:
+        get_item(conn, iid)
+        src = conn.execute("SELECT * FROM attachments WHERE id=? AND item_id=?", (src_id, iid)).fetchone()
+    finally:
+        conn.close()
+    if not src or src["kind"] != "file" or src["render"] != "image":
+        raise ApiError(404, f"no image attachment #{src_id} on D-{iid}")
+    src_path = os.path.join(FILES, src["stored"])
+    size = source_size(src_path)
+    if size is None:  # no Pillow, or a format it can't read (SVG): trust the browser's numbers
+        try:
+            size = (int(mk.get("width")), int(mk.get("height")))
+        except (TypeError, ValueError):
+            raise ApiError(400, "markup: width and height (the source image's pixels) are required")
+    w, hgt = size
+    if not (0 < w and 0 < hgt and w * hgt <= MARKUP_MAX_PIXELS):
+        raise ApiError(400, f"markup: image size {w}x{hgt} is not supported")
+    shapes = clean_markup(mk.get("shapes"), w, hgt)
+    png = render_markup(src_path, shapes)
+    rendered_by = "server"
+    if png is None:
+        if not client_png:
+            raise ApiError(400, "markup: send the rendered PNG (this server can't render this image)")
+        if png_size(client_png) != (w, hgt):
+            raise ApiError(400, f"markup: the PNG must be a {w}x{hgt} PNG (the source image's size)")
+        png, rendered_by = client_png, "browser"
+    if len(png) > MAX_UPLOAD:
+        raise ApiError(413, "rendered markup exceeds 25 MB")
+    ts = now_iso()
+    src_label = src["label"] or src["filename"]
+    doc = {"version": 1, "author": "owner", "created": ts, "note": note,
+           "source": {"attachment_id": src_id, "item_id": iid, "filename": src["filename"],
+                      "label": src_label, "width": w, "height": hgt},
+           "coordinates": "source image pixels, origin top-left, x right, y down",
+           "rendered_by": rendered_by, "shapes": shapes}
+    stem = os.path.splitext(src["filename"] or "image")[0]
+    with _write_lock:
+        conn = db()
+        try:
+            get_item(conn, iid)
+            n = conn.execute("SELECT COUNT(*) FROM attachments WHERE markup_of=?", (src_id,)).fetchone()[0]
+            label = f"Markup {n + 1} of {src_label}" + (f": {note.splitlines()[0][:120]}" if note else "")
+            aid = store_file(conn, iid, "owner", f"{stem}-markup-{n + 1}.png", png, label, ts=ts)
+            conn.execute("UPDATE attachments SET markup_of=?, markup=?, note=? WHERE id=?",
+                         (src_id, json.dumps(doc, separators=(",", ":")), note, aid))
+            log_event(conn, iid, "owner", "markup", f"on #{src_id} {src_label}" + (f": {note}" if note else ""), ts)
+            conn.execute("UPDATE items SET snoozed_at=NULL WHERE id=?", (iid,))
+            touch(conn, iid, "owner", ts)
+            conn.commit()
+            a = conn.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
+            out = markup_summary(conn, a)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    h.send_json(out, 201)
+
+
+@route("GET", r"/api/items/(\d+)/markups")
+def list_markups(h, iid):
+    iid = int(iid)
+    conn = db()
+    try:
+        get_item(conn, iid)
+        rows = conn.execute("SELECT * FROM attachments WHERE item_id=? AND markup_of IS NOT NULL"
+                            " ORDER BY id", (iid,)).fetchall()
+        h.send_json({"item_id": iid, "markups": [markup_summary(conn, a) for a in rows]})
+    finally:
+        conn.close()
+
+
+@route("GET", r"/api/attachments/(\d+)/markup")
+def get_markup(h, aid):
+    conn = db()
+    try:
+        a = conn.execute("SELECT markup FROM attachments WHERE id=?", (int(aid),)).fetchone()
+    finally:
+        conn.close()
+    if not a or not a["markup"]:
+        raise ApiError(404, f"attachment #{aid} is not a markup")
+    h.send_bytes(a["markup"].encode(), "application/json", headers={"Cache-Control": "no-store"})
 
 
 def message_files(files):

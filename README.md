@@ -11,7 +11,8 @@ by picking an option, writing a prose reply, or both. Agents poll for the
 answers with one CLI call and act on them.
 
 It is a single Python file plus a static UI: Python 3.10+, **standard library
-only** (`http.server` + `sqlite3`), no build step, no dependencies. It is not tied
+only** (`http.server` + `sqlite3`), no build step, no dependencies (Pillow, if
+installed, renders image markups on the server; without it the browser does). It is not tied
 to an agent framework. Anything that can run a shell command or make an HTTP
 request can use it.
 
@@ -49,6 +50,11 @@ request can use it.
   box.
 - **Image viewer**: arrow keys, swipe, zoom and pan with a trackpad, mouse wheel,
   pinch or keys, and deep links to a single image.
+- **Image markup**: the owner draws on any image attachment (pen, line, arrow,
+  box, circle, text; four colours, two widths, undo/redo) with a mouse, a finger
+  or an Apple Pencil, and saves it with a note. The markup becomes a new
+  attachment: a flattened PNG plus the vector shapes in image pixels. Agents
+  see it in `rd changes` and read it with `rd markups` and `rd fetch-attachment`.
 - **Agent polling**: `rd changes --since T` returns every answer, comment, TODO
   completion, new request and status change since `T`, as JSON.
 - **Owner sign-in**: only the owner's browser (signed in with a one-time link)
@@ -160,6 +166,9 @@ rd claim <id> --note "plan, branch, ETA"   # owner's workstream request -> in_pr
 rd link A blocks B | rd link A blocked-by B | rd unlink A blocks B
 rd projects [--json]                   # per-project rollup
 rd ref pr 123 | rd ref commit 3bed51b | rd ref issue ABC-45   # desk items that mention it
+rd markups <id> [--json]               # the owner's drawings on the item's images
+rd fetch-attachment <id> <att-id> [-o FILE|DIR] [--json-output F] [--no-json]
+                                       # download a file; for a markup also FILE.json (the shapes)
 rd delete <id>                         # permanent, removes its files
 ```
 
@@ -189,7 +198,10 @@ rd delete <id>                         # permanent, removes its files
  "requests": [{"id": 9, "title": "Docs: write the upgrade guide", "project": "docs", "body": "...",
                "priority": "soon", "status": "requested", "blocks": [2], "blocked_by": [],
                "attachments": []}],
- "todos_done": [{"id": 4, "title": "...", "project": "infra", "done_at": "...", "note": "..."}]}
+ "todos_done": [{"id": 4, "title": "...", "project": "infra", "done_at": "...", "note": "..."}],
+ "markups":  [{"id": 131, "item_id": 3, "item_title": "...", "source_id": 120, "note": "route it here",
+               "n_shapes": 4, "tools": ["arrow", "pen"], "source": {...attachment...},
+               "png": {...attachment, with href and path...}, "json_href": "/api/attachments/131/markup"}]}
 ```
 
 - `answers`: the owner's answers. `choice_labels` are the picked options' labels.
@@ -203,6 +215,7 @@ rd delete <id>                         # permanent, removes its files
   with `rd claim <id> --note "plan"`, report with `rd comment`, and finish with
   `rd close`.
 - `todos_done`: TODOs the owner completed. `note` is any text they sent with it.
+- `markups`: drawings the owner saved on an image (see [Image markup](#image-markup)).
 
 ## Concepts
 
@@ -254,11 +267,54 @@ Mentions (`D-12` in any text) become backlinks automatically.
 - **Image viewer**: click any image. Use `←`/`→`, `+`/`-`, `0` to fit, `1` for
   100 %, drag to pan and pinch to zoom; double-click switches between fit and
   100 %.
+- **Image markup**: in the viewer, **Mark up** (`m`) opens the drawing tools
+  (see [Image markup](#image-markup)).
 - **Pasting images**: in any reply, answer or description box, `Ctrl/Cmd+V` or
   drag and drop adds an image. It uploads with the message (at most 20 files and
   25 MB per message).
 
 Press `?` in the UI for every shortcut.
+
+## Image markup
+
+Open any image attachment and press **Mark up** (or `m`). The owner can draw to
+show an agent, for example, how to route something:
+
+- **Tools**: Pen (`p`), Line (`l`), Arrow (`a`), Box (`r`), Circle (`c`), Text (`t`)
+  and Pan (`h`). Shift keeps lines at 45° steps and boxes/circles square. Four
+  colours, thin or thick.
+- **Undo / Redo / Clear**: buttons, or `Ctrl/⌘+Z` and `Ctrl/⌘+Shift+Z` (`Ctrl+Y`).
+- **Zoom and pan** work as in the viewer: wheel or pinch zooms, middle-drag, Space+drag,
+  the Pan tool or two fingers pan. Shapes are stored in **image pixels**, so they
+  stay on the image at any zoom.
+- **Touch and Apple Pencil** (pointer events): a finger draws until a pencil is
+  used; from then on the pencil draws and fingers pan and pinch.
+- **Save** (or Enter in the note field) needs the owner sign-in. **Cancel** or
+  `Esc` leaves markup mode (asking first if there is a drawing).
+
+A saved markup is a new attachment on the item, linked to the image it was drawn
+on: a **flattened PNG** (the image with the drawing burnt in) and the **vector
+JSON**. The server renders the PNG with Pillow when Pillow is installed and can
+read the source; otherwise (no Pillow, or an SVG source) it keeps the PNG the
+browser rendered from the same shapes. On the item page and on queue cards,
+markups appear as thumbnails under their source image; in the viewer,
+**Show original** (`o`) switches between the markup and the original.
+
+The vector JSON (`GET /api/attachments/<id>/markup`, or `rd fetch-attachment`):
+
+```json
+{"version": 1, "author": "owner", "created": "2026-12-08T19:02:24.568438Z", "note": "route it here",
+ "source": {"attachment_id": 33, "item_id": 101, "filename": "layout.png", "label": "layout", "width": 2420, "height": 1155},
+ "coordinates": "source image pixels, origin top-left, x right, y down", "rendered_by": "server",
+ "shapes": [{"type": "pen", "color": "#e5484d", "width": 6.0, "points": [[50, 50], [80, 70]]},
+            {"type": "arrow", "color": "#0b6fe0", "width": 5.0, "points": [[200, 200], [400, 150]]},
+            {"type": "rect", "color": "#24a148", "width": 4.0, "points": [[100, 250], [300, 350]]},
+            {"type": "text", "color": "#0b6fe0", "size": 28.0, "text": "via here", "points": [[220, 120]]}]}
+```
+
+`line` and `arrow` points are start and end (the arrowhead is at the end), `rect`
+and `ellipse` points are two opposite corners of the box, and a `text` point is the
+left end of its baseline.
 
 ## Configuration
 
@@ -331,6 +387,9 @@ credential (see [Owner sign-in](#owner-sign-in)); without it they return 401.
 | GET | `/api/projects` | per-project rollup |
 | GET | `/api/refs/<pr\|commit\|issue>/<key>` | desk items that mention a reference, plus its URL |
 | GET | `/api/config` | the reference settings the UI uses |
+| POST | `/api/items/<id>/attachments/<att-id>/markups` | **owner**: multipart `markup` (JSON `{width, height, shapes}`), `note`, optional `png` file (the browser's rendering); returns the new markup |
+| GET | `/api/items/<id>/markups` | `{markups: [...]}`, what `rd markups` prints |
+| GET | `/api/attachments/<att-id>/markup` | a markup's vector JSON |
 | GET | `/files/<att-id>/<name>` | an uploaded file; `?mode=raw` returns Markdown or text as `text/plain`, `?mode=sandbox` serves HTML for the sandboxed iframe |
 
 Comments, attachments, links, `close`, `convert` and `update` act as the agent
@@ -421,6 +480,8 @@ can no longer change the options of an answered item.
 - The data lives in `<data-dir>/reviewdesk.db` (SQLite, WAL mode) and
   `<data-dir>/files/<item>/<uuid>_<name>`. The owner credential lives in
   `<data-dir>/owner-token` and `<data-dir>/login-link.txt`, both mode 0600.
+- An owner markup is an `attachments` row (its flattened PNG) with `markup_of` (the
+  source attachment), `markup` (the vector JSON) and `note` (schema v6).
 - `PRAGMA user_version` tracks the schema version. When the server starts on an
   older database, it first copies the data directory to
   `<data-dir>/backup-<UTC timestamp>/` (a consistent SQLite snapshot plus the
@@ -448,15 +509,20 @@ needs only Python. Commit references are tested when `git` is installed. CI runs
 it on Python 3.10 to 3.13 (`.github/workflows/test.yml`).
 
 Optional browser tests (Playwright) cover owner sign-in, the review queue, the
-TODO checklist, the image viewer and image pasting, on desktop and phone
-viewports. They sign in through the one-time link, as a person would:
+TODO checklist, the image viewer, image pasting and image markup, on desktop and
+phone viewports. They sign in through the one-time link, as a person would:
 
 ```bash
 cd tests/browser
 npm install && npx playwright-core install chromium   # or set CHROMIUM_PATH
 node run.js                                           # starts a throwaway server
 node screenshots.js                                   # re-renders docs/screenshots from seed_demo.py
+node markup.js                                        # image markup: draw, zoom, pencil/finger, save, rd
 ```
+
+`markup.js` takes `PLAYWRIGHT_CORE` (a `playwright-core` directory) and
+`CHROMIUM_PATH` when they are not installed here, and `RD_SHOTS=<dir>` to keep its
+screenshots.
 
 ## Examples
 
@@ -468,12 +534,16 @@ node screenshots.js                                   # re-renders docs/screensh
 - `examples/tcpfwd.py`: forwards one private interface address to the
   localhost-only desk.
 - `scripts/seed_demo.py`: fills an empty desk with example items.
+- `rd_watch.py`: turns `rd changes` JSON into one line per owner event (answer,
+  comment, markup, request) and saves the next `--since`, for an agent's watch
+  loop: `rd changes --since "$(cat last)" | python3 rd_watch.py last`.
 
 ## Layout
 
 ```
 server.py           the server: HTTP API, SQLite storage, static file serving
 rd                  the agent CLI
+rd_watch.py         one line per owner event from `rd changes`, for watch loops
 static/             the UI: index.html, app.js, app.css, md.js (Markdown + references), viewer.js
 start.sh, stop.sh   run the server in the background
 scripts/            seed_demo.py
