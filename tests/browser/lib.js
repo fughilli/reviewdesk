@@ -46,9 +46,32 @@ function png(w = 64, h = 48, hue = 0) {
     chunk("IDAT", zlib.deflateSync(Buffer.from(rows))), chunk("IEND", Buffer.alloc(0))]);
 }
 
+// Owner credential for the test's own API calls (retract, snooze, done...): the
+// owner token from the throwaway desk's data directory (run.js sets RD_DATA_DIR).
+function ownerHeaders() {
+  const d = process.env.RD_DATA_DIR;
+  if (!d) return {};
+  return { Authorization: "Bearer " + fs.readFileSync(path.join(d, "owner-token"), "utf8").trim() };
+}
+
+// A browser context signed in as the owner the way a person does it: by opening
+// the one-time link from <data-dir>/login-link.txt (each visit mints the next one).
+async function ownerContext(browser, base, opts) {
+  const ctx = await browser.newContext(opts);
+  const d = process.env.RD_DATA_DIR;
+  if (d) {
+    const code = new URL(fs.readFileSync(path.join(d, "login-link.txt"), "utf8").trim()).searchParams.get("code");
+    const p = await ctx.newPage();
+    await p.goto(base + "/login?code=" + encodeURIComponent(code));
+    await p.close();
+  }
+  return ctx;
+}
+
 function client(base) {
   async function J(method, p, body) {
-    const r = await fetch(base + p, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+    const headers = Object.assign(body ? { "Content-Type": "application/json" } : {}, ownerHeaders());
+    const r = await fetch(base + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
     const t = await r.text();
     try { return JSON.parse(t); } catch (e) { return t; }
   }
@@ -59,4 +82,4 @@ function client(base) {
   return { J, upload };
 }
 
-module.exports = { launch, png, client };
+module.exports = { launch, png, client, ownerContext, ownerHeaders };

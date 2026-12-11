@@ -28,9 +28,13 @@
     const r = await fetch(path, o);
     let data = null;
     try { data = await r.json(); } catch (e) { /* non-JSON */ }
+    if (r.status === 401) showSignin(true);
     if (!r.ok) throw new Error((data && data.error) || r.status + " " + r.statusText);
     return data;
   }
+  // Owner actions need the sign-in cookie (set by the one-time /login link). Without
+  // it the desk is read-only and a banner says how to sign in.
+  function showSignin(on) { $("#signin").hidden = !on; }
   function when(iso) {
     if (!iso) return "";
     const d = new Date(iso), now = Date.now(), s = (now - d) / 1000;
@@ -1440,6 +1444,7 @@
   });
   $("#help-btn").onclick = () => $("#help").showModal();
 
+  api("/api/session").then((s) => showSignin(!s.owner)).catch(() => { /* older server */ });
   api("/api/config").then((c) => { Object.assign(CFG, c); MD.configure(c); })
     .catch(() => { /* reference linking stays off */ }).finally(route);
 })();

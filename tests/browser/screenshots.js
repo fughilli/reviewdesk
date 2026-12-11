@@ -5,7 +5,7 @@ const fs = require("fs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
-const { launch } = require("./lib");
+const { launch, ownerContext } = require("./lib");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const OUT = path.resolve(process.argv[2] || path.join(ROOT, "docs", "screenshots"));
@@ -17,7 +17,8 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rd-shots-"));
   const port = await freePort();
   const base = "http://127.0.0.1:" + port;
-  const env = Object.assign({}, process.env, { RD_DATA_DIR: path.join(tmp, "data"), RD_URL: base, RD_PR_URL_BASE: "https://github.com/example/webapp/pull/" });
+  process.env.RD_DATA_DIR = path.join(tmp, "data");  // seed_demo.py and ownerContext read the owner credential here
+  const env = Object.assign({}, process.env, { RD_URL: base, RD_PR_URL_BASE: "https://github.com/example/webapp/pull/" });
   const srv = spawn(PY, [path.join(ROOT, "server.py"), "--port", String(port)], { env, stdio: "ignore" });
   for (let i = 0; i < 100; i++) { try { if ((await fetch(base + "/healthz")).ok) break; } catch (e) { await pause(100); } }
   const seed = spawnSync(PY, [path.join(ROOT, "scripts", "seed_demo.py")], { env, stdio: "inherit" });
@@ -27,7 +28,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const desktop = { viewport: { width: 1200, height: 860 }, colorScheme: "light" };
   const phone = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: "light" };
   async function shot(name, opts, url, prep, full) {
-    const ctx = await browser.newContext(opts);
+    const ctx = await ownerContext(browser, base, opts);
     const p = await ctx.newPage();
     p.on("pageerror", (e) => { console.log(name + ": page error " + e.message); process.exitCode = 1; });
     await p.goto(base + url, { waitUntil: "networkidle" });

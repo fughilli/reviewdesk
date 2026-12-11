@@ -2,9 +2,11 @@
 """Fill a Review Desk with generic example items, to try the UI or take screenshots.
 
     RD_DATA_DIR=/tmp/rd-demo RD_PR_URL_BASE=https://github.com/example/webapp/pull/ ./server.py &
-    RD_URL=http://127.0.0.1:8471 scripts/seed_demo.py
+    RD_DATA_DIR=/tmp/rd-demo RD_URL=http://127.0.0.1:8471 scripts/seed_demo.py
 
 Use an empty, throwaway desk: the script only adds items. Everything is made up.
+It also plays the owner (an answer, a workstream request), so it needs the owner
+token: RD_OWNER_TOKEN, or the owner-token file in RD_DATA_DIR.
 """
 import json
 import os
@@ -18,12 +20,27 @@ from datetime import date, timedelta
 BASE = os.environ.get("RD_URL", "http://127.0.0.1:8471").rstrip("/")
 
 
-def call(method, path, body=None, raw=None):
+def owner_token():
+    tok = os.environ.get("RD_OWNER_TOKEN", "").strip()
+    if tok:
+        return tok
+    path = os.path.join(os.environ.get("RD_DATA_DIR") or os.path.join(os.path.dirname(__file__), "..", "data"),
+                        "owner-token")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        sys.exit(f"seed_demo: owner token not found at {path}; set RD_DATA_DIR (or RD_OWNER_TOKEN)")
+
+
+def call(method, path, body=None, raw=None, owner=False):
     data, headers = None, {}
     if body is not None:
         data, headers = json.dumps(body).encode(), {"Content-Type": "application/json"}
     elif raw is not None:
         data, headers = raw, {"Content-Type": "application/octet-stream"}
+    if owner:
+        headers["Authorization"] = "Bearer " + owner_token()
     req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read() or b"null")
@@ -119,18 +136,19 @@ def main():
                                          "priority": "soon",
                                          "body": "Cover the new pagination, the settings migration and the "
                                                  "removed v1 endpoints. Blocks the release.",
-                                         "blocks": [rel]})["id"]
+                                         "blocks": [rel]}, owner=True)["id"]
     call("POST", f"/api/items/{ws}/claim", {"comment": "Taking this. Outline first, then a draft PR."})
     comment(ws, "Outline is up in #415. Two questions in the PR description.")
 
     gen = new(title="Docs: which static site generator?", project="docs",
               options=[{"label": "Keep the current one", "recommended": True}, {"label": "Switch to a new one"}])
-    call("POST", f"/api/items/{gen}/answer", {"choices": ["o1"], "text": "Keep it. Revisit after 2.4."})
+    call("POST", f"/api/items/{gen}/answer", {"choices": ["o1"], "text": "Keep it. Revisit after 2.4."},
+         owner=True)
     comment(gen, "Thanks. I'll pin the version and close this.")
 
     old = new(title="API: rename the `owner_id` field?", project="api", priority="whenever",
               options=[{"label": "Keep the name", "recommended": True}, {"label": "Rename to account_id"}])
-    call("POST", f"/api/items/{old}/answer", {"choices": ["o1"], "text": ""})
+    call("POST", f"/api/items/{old}/answer", {"choices": ["o1"], "text": ""}, owner=True)
     call("POST", f"/api/items/{old}/close", {"comment": "Kept as is."})
 
     n = len(call("GET", "/api/items?status=all")["items"])
