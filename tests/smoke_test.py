@@ -8,7 +8,8 @@ directory, as an owner script would), reads them back
 with `rd changes`, checks upload sanitising and file headers, reference linking,
 blocking links, workstream requests, the review queue and owner TODOs, and
 owner authentication (sign-in link, cookie, CSRF, agents can't act as the owner,
-options locked once answered), and deletes what it created. Stops the server
+options locked once answered), owner markup on images (save, list, fetch,
+change event, refusals), and deletes what it created. Stops the server
 at the end. Exit 0 = pass.
 
     python3 tests/smoke_test.py
@@ -244,6 +245,7 @@ def main():
     check(st == 400, "javascript: link rejected")
 
     v2(iid, t0)
+    markup_tests()
 
 
 def jpost(path, obj, headers=None):
@@ -693,6 +695,134 @@ def auth_tests():
     check(st == 303 and "Secure" in h.get("Set-Cookie", ""), "behind an https proxy the cookie is Secure")
     st, h, _ = req("POST", "/logout", b"", dict(Origin=BASE, **sess))
     check(st == 204 and "Max-Age=0" in h.get("Set-Cookie", ""), "/logout clears the cookie")
+
+
+def has_pillow():
+    try:
+        import PIL.Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def markup_tests():
+    print("owner markup on images")
+    t0 = json.loads(req("GET", "/healthz")[2])["now"]
+    tmp = os.path.join(TMP, "markup")
+    os.makedirs(tmp)
+    p_png = os.path.join(tmp, "layout.png")
+    with open(p_png, "wb") as f:
+        f.write(png(40, 30))
+    p_svg = os.path.join(tmp, "diagram.svg")
+    with open(p_svg, "w") as f:
+        f.write('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="#fff"/></svg>')
+    p_md = os.path.join(tmp, "notes.md")
+    with open(p_md, "w") as f:
+        f.write("# notes\n")
+    iid = int(rd("new", "--title", "[smoke test] markup", "--attach", p_png, "--attach", p_svg,
+                 "--attach", p_md).split()[1].lstrip("#"))
+    created.append(iid)
+    other = int(rd("new", "--title", "[smoke test] markup other", "--attach", p_png).split()[1].lstrip("#"))
+    created.append(other)
+    atts = {a["filename"]: a for a in json.loads(rd("show", str(iid), "--json"))["attachments"]}
+    src, svg, md = atts["layout.png"]["id"], atts["diagram.svg"]["id"], atts["notes.md"]["id"]
+    other_src = json.loads(rd("show", str(other), "--json"))["attachments"][0]["id"]
+    shapes = [
+        {"type": "pen", "color": "#E5484D", "width": 2, "points": [[2, 2], [10, 6], [18, 4]], "junk": 1},
+        {"type": "line", "color": "#111111", "width": 1, "points": [[0, 29], [39, 29]]},
+        {"type": "arrow", "color": "#0b6fe0", "width": 2, "points": [[5, 25], [35, 8]]},
+        {"type": "rect", "color": "#24a148", "width": 1.5, "points": [[4, 4], [20, 20]]},
+        {"type": "ellipse", "color": "#24a148", "width": 1.5, "points": [[22, 10], [36, 24]]},
+        {"type": "text", "color": "#e5484d", "size": 9, "text": "via", "points": [[24, 9]]},
+    ]
+
+    def post(src_id, doc, note="", png_bytes=None, item=iid, headers=None):
+        files = [("png", "markup.png", png_bytes, "image/png")] if png_bytes else []
+        data, ct = multipart([("markup", json.dumps(doc)), ("note", note)], files)
+        return req("POST", f"/api/items/{item}/attachments/{src_id}/markups", data,
+                   dict({"Content-Type": ct}, **(headers if headers is not None else OWNER)))
+
+    doc = {"width": 40, "height": 30, "shapes": shapes}
+    st, _, _ = post(src, doc, headers={})
+    check(st == 401, "markup without the owner credential -> 401")
+    st, _, _ = post(src, doc, headers={"Authorization": "Bearer wrong-token-0123456789"})
+    check(st == 401, "markup with a wrong owner token -> 401")
+    for bad, why in (({"shapes": []}, "no shapes"),
+                     ({"shapes": [{"type": "blob", "color": "#000000", "points": [[1, 1]]}]}, "an unknown tool"),
+                     ({"shapes": [{"type": "line", "color": "red", "points": [[1, 1], [2, 2]]}]}, "a colour that is not #rrggbb"),
+                     ({"shapes": [{"type": "line", "color": "#000000", "points": [[1, 1]]}]}, "a line with one point"),
+                     ({"shapes": [{"type": "text", "color": "#000000", "text": " ", "points": [[1, 1]]}]}, "empty text")):
+        st, _, _ = post(src, dict(bad, width=40, height=30))
+        check(st == 400, f"markup with {why} -> 400")
+    check(post(md, doc)[0] == 404, "markup of a Markdown attachment -> 404")
+    check(post(other_src, doc)[0] == 404, "markup of another item's attachment -> 404")
+
+    if has_pillow():
+        st, _, b = post(src, doc, "Route it under the shield\nsecond line")
+        check(st == 201 and json.loads(b)["rendered_by"] == "server", "owner markup saved, PNG rendered by the server")
+    else:
+        st, _, b = post(src, doc, "Route it under the shield\nsecond line")
+        check(st == 400, "without Pillow, a markup needs the browser's PNG")
+        st, _, b = post(src, doc, "Route it under the shield\nsecond line", png(40, 30))
+        check(st == 201 and json.loads(b)["rendered_by"] == "browser", "owner markup saved with the browser's PNG")
+    m = json.loads(b)
+    check(m["source_id"] == src and m["author"] == "owner" and m["n_shapes"] == 6
+          and m["note"] == "Route it under the shield\nsecond line", "markup links its source, author, note and shapes")
+    check(m["png"]["markup_of"] == src and m["png"]["label"].startswith("Markup 1 of layout.png: Route it"),
+          "the markup is an attachment labelled after its source and note")
+
+    # a source Pillow can't read (SVG): the browser's PNG is required, at the source's size
+    check(post(svg, doc)[0] == 400, "SVG source without the browser's PNG -> 400")
+    check(post(svg, doc, "", png(20, 10))[0] == 400, "SVG source with a PNG of the wrong size -> 400")
+    st, _, b = post(svg, doc, "svg", png(40, 30))
+    check(st == 201 and json.loads(b)["rendered_by"] == "browser", "SVG source: the browser's PNG is kept")
+    svg_mk = json.loads(b)["id"]
+
+    print("markups: list, fetch, item JSON")
+    lst = json.loads(req("GET", f"/api/items/{iid}/markups")[2])["markups"]
+    check([x["id"] for x in lst] == [m["id"], svg_mk], "GET /api/items/<id>/markups lists both, oldest first")
+    out = rd("markups", f"D-{iid}")
+    check(f"#{m['id']} on #{src} layout.png" in out and "note: Route it under the shield" in out, "rd markups prints them")
+    it = json.loads(rd("show", str(iid), "--json"))
+    a = next(x for x in it["attachments"] if x["id"] == m["id"])
+    check(a["render"] == "image" and a["markup_href"] == f"/api/attachments/{m['id']}/markup" and "markup" not in a,
+          "the item lists the markup as an image with a link to its JSON (not the JSON itself)")
+    check(f"owner markup of #{src}" in rd("show", str(iid)), "rd show marks the markup")
+    dest = os.path.join(tmp, "got.png")
+    o = rd("fetch-attachment", str(iid), str(m["id"]), "-o", dest)
+    with open(dest, "rb") as f:
+        got = f.read()
+    check(got.startswith(b"\x89PNG") and struct.unpack(">II", got[16:24]) == (40, 30),
+          "rd fetch-attachment writes the flattened PNG, at the source's size")
+    with open(os.path.join(tmp, "got.json")) as f:
+        jd = json.load(f)
+    check("got.json" in o and jd["author"] == "owner" and jd["source"]["attachment_id"] == src
+          and jd["source"]["width"] == 40 and len(jd["shapes"]) == 6, "... and the vector JSON next to it")
+    check(jd["shapes"][0] == {"type": "pen", "color": "#e5484d", "points": [[2.0, 2.0], [10.0, 6.0], [18.0, 4.0]],
+                              "width": 2.0}, "shapes are stored cleaned (unknown keys dropped, colour lower-cased)")
+    if has_pillow():
+        from PIL import Image
+        px = Image.open(dest).convert("RGB").getpixel((4, 12))  # on the green box's left edge
+        check(px[0] < 100 and px[1] > px[0], f"the drawing is burnt into the PNG (pixel {px})")
+    rd("fetch-attachment", str(iid), str(src), "-o", os.path.join(tmp, "orig.png"))
+    check(not os.path.exists(os.path.join(tmp, "orig.json")), "a plain image is fetched without a JSON")
+    check(req("GET", f"/api/attachments/{src}/markup")[0] == 404, "GET /api/attachments/<plain image>/markup -> 404")
+
+    print("markups: rd changes")
+    ch = json.loads(rd("changes", "--since", t0))
+    mc = [x for x in ch["markups"] if x["item_id"] == iid]
+    check([x["id"] for x in mc] == [m["id"], svg_mk], "rd changes lists the owner's markups")
+    check(mc[0]["note"].startswith("Route it") and mc[0]["source"]["id"] == src and mc[0]["item_title"] == "[smoke test] markup"
+          and mc[0]["png"]["path"], "... with the note, the source, the item title and the PNG's local path")
+    check(not any(e["kind"] == "markup" for e in ch["events"]), "... and not again as a plain event")
+    watch = subprocess.run([sys.executable, os.path.join(ROOT, "rd_watch.py"), os.path.join(tmp, "last")],
+                           input=json.dumps(ch), capture_output=True, text=True, check=True)
+    check(f"MARKUP D-{iid} on #{src} layout.png: Route it under the shield" in watch.stdout,
+          "rd_watch.py prints a MARKUP line")
+    ch2 = json.loads(rd("changes", "--since", ch["now"]))
+    check(not ch2["markups"], "polling from 'now' returns no markup again")
+    hist = [e for e in json.loads(rd("show", str(iid), "--json"))["events"] if e["kind"] == "markup"]
+    check(len(hist) == 2 and hist[0]["actor"] == "owner", "item history records the markups")
 
 
 if __name__ == "__main__":

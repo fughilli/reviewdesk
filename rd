@@ -260,6 +260,8 @@ def cmd_show(a):
             src = x.get("url") or x.get("path") or f"{BASE}{x['href']}"
             who = (" [owner, with answer]" if x["answer_id"] else
                    f" [in comment {x['comment_id']}]" if x.get("comment_id") else "")
+            if x.get("markup_of"):
+                who += f" [owner markup of #{x['markup_of']}; JSON: {BASE}{x['markup_href']}]"
             print(f"  #{x['id']} {x['label']}: {src}{who}")
     if it["answers"]:
         print("\nAnswers (oldest first):")
@@ -274,6 +276,62 @@ def cmd_show(a):
             print(f"  [{c['created']}] {c['author']}: " + c["body"].replace("\n", "\n    "))
             for x in c.get("attachments", []):
                 print(f"    [file #{x['id']}] {x['filename']} ({x['content_type']}, {x['size']} B): {x['path']}")
+
+
+def fetch_raw(path):
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=120) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error")
+        except Exception:  # noqa: BLE001
+            msg = e.reason
+        sys.exit(f"rd: GET {path}: HTTP {e.code}: {msg}")
+    except urllib.error.URLError as e:
+        sys.exit(f"rd: cannot reach {BASE} ({e.reason}); is the server running? (set RD_URL)")
+
+
+def cmd_markups(a):
+    d = call("GET", f"/api/items/{a.id}/markups")
+    if a.json:
+        return out(d)
+    if not d["markups"]:
+        print(f"(no markups on D-{a.id})")
+    for m in d["markups"]:
+        src = m["source"] or {}
+        print(f"#{m['id']} on #{m['source_id']} {src.get('label') or src.get('filename') or '?'}"
+              f"  [{m['created']}, {m['author']}, {m['n_shapes']} shapes: {', '.join(m['tools'])}]")
+        if m["note"]:
+            print("    note: " + m["note"].replace("\n", "\n          "))
+        print(f"    png:  {m['png'].get('path') or BASE + m['png']['href']}")
+        print(f"    json: {BASE}{m['json_href']}")
+    if d["markups"]:
+        print(f"-- fetch with: rd fetch-attachment {a.id} <attachment id> -o FILE.png"
+              " (writes FILE.json too for a markup)")
+
+
+def cmd_fetch_attachment(a):
+    it = call("GET", f"/api/items/{a.id}")
+    att = next((x for x in it["attachments"] if x["id"] == a.att), None)
+    if not att:
+        sys.exit(f"rd: D-{a.id} has no attachment #{a.att}")
+    if att["kind"] != "file":
+        sys.exit(f"rd: attachment #{a.att} is a link: {att['url']}")
+    dest = a.output or att["filename"]
+    if os.path.isdir(dest):
+        dest = os.path.join(dest, att["filename"])
+    with open(dest, "wb") as f:
+        f.write(fetch_raw(att["href"]))
+    print(f"wrote {dest} ({att['content_type']}, attachment #{a.att}: {att['label']})")
+    if att.get("markup_href") and not a.no_json:
+        jdest = a.json_output or os.path.splitext(dest)[0] + ".json"
+        doc = json.loads(fetch_raw(att["markup_href"]))
+        with open(jdest, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        print(f"wrote {jdest} (markup vector JSON: {len(doc.get('shapes', []))} shapes on"
+              f" #{att['markup_of']}, {doc['source']['width']}x{doc['source']['height']} px)")
 
 
 def cmd_changes(a):
@@ -406,6 +464,19 @@ def main():
     p.add_argument("id", type=item_id)
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("markups", help="the owner's drawings on an item's images")
+    p.add_argument("id", type=item_id)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_markups)
+
+    p = sub.add_parser("fetch-attachment", help="download an attachment (a markup: its PNG and its JSON)")
+    p.add_argument("id", type=item_id)
+    p.add_argument("att", type=item_id, metavar="ATTACHMENT_ID")
+    p.add_argument("-o", "--output", help="file or directory (default: the attachment's filename here)")
+    p.add_argument("--json-output", help="where to write a markup's vector JSON (default: OUTPUT with .json)")
+    p.add_argument("--no-json", action="store_true", help="don't write a markup's vector JSON")
+    p.set_defaults(fn=cmd_fetch_attachment)
 
     p = sub.add_parser("changes", help="owner answers/comments/events, new requests, TODOs done (JSON)")
     p.add_argument("--since", required=True, help="ISO-8601; use the previous result's 'now'")
