@@ -127,7 +127,10 @@ Give each agent the `rd` CLI (set `RD_URL` if the desk is not on
 Answered items leave the owner's queue on their own. They come back only when an
 agent reopens them or posts new activity.
 
-A paragraph like this works well in an agent's instructions:
+[AGENTS.md](AGENTS.md) has the longer version: how to write a decision the owner
+can answer in one read, when to attach images, how to watch for answers and how
+to keep the desk tidy. Point your agents at it. A paragraph like this works well
+in an agent's instructions:
 
 > When you need a decision from the owner, run `rd new` with one question, a
 > self-contained body, 2–4 `--option`s with your pick marked `recommended`, and
@@ -544,6 +547,7 @@ screenshots.
 server.py           the server: HTTP API, SQLite storage, static file serving
 rd                  the agent CLI
 rd_watch.py         one line per owner event from `rd changes`, for watch loops
+AGENTS.md           how agents should use the desk
 static/             the UI: index.html, app.js, app.css, md.js (Markdown + references), viewer.js
 start.sh, stop.sh   run the server in the background
 scripts/            seed_demo.py
