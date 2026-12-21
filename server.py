@@ -35,7 +35,10 @@ import uuid
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also when loaded by file path
+import projects as PJ  # noqa: E402  (projects, shelving, owner odds; same directory)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -67,7 +70,7 @@ DUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STATUS_ALIASES = {"requests": ["requested", "in_progress"],
                   "active": ["open", "answered", "requested", "in_progress"],
                   "finished": ["closed", "done"]}
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 RETRACT_WINDOW_S = 600  # owner may undo an answer/comment for 10 minutes
 MAX_FILES_PER_MESSAGE = 20
 
@@ -114,6 +117,7 @@ _write_lock = threading.Lock()
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+ODDS = PJ.OddsCache(ttl=60)      # owner odds + dependency chains, rebuilt when the desk changes
 
 
 def norm_iso(s):
@@ -419,8 +423,9 @@ def init_db():
 # backup + migration
 
 
-def backup_data(reason):
-    """Copy data/ (consistent DB snapshot + files + logs) to data/backup-<ts>/."""
+def backup_data(reason, with_files=True):
+    """Copy data/ (consistent DB snapshot + files + logs) to data/backup-<ts>/.
+    with_files=False snapshots only the DB (for migrations that never touch files)."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dst = os.path.join(DATA, f"backup-{ts}")
     os.makedirs(dst)
@@ -433,6 +438,8 @@ def backup_data(reason):
         full = os.path.join(DATA, name)
         if name.startswith(("backup-", "reviewdesk.db")) or name in ("owner-token", "login-link.txt"):
             continue  # secrets stay out of backups
+        if not with_files and name == "files":
+            continue
         if os.path.isdir(full):
             shutil.copytree(full, os.path.join(dst, name))
         else:
@@ -449,7 +456,8 @@ def migrate(conn):
         return
     n_items = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
     if n_items:
-        backup_data(f"before schema migration v{v} -> v{SCHEMA_VERSION}")
+        # v7 (projects) only adds tables/columns: a DB snapshot is enough, the files stay put
+        backup_data(f"before schema migration v{v} -> v{SCHEMA_VERSION}", with_files=v < 6)
     with _write_lock:
         if v < 1:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
@@ -478,9 +486,13 @@ def migrate(conn):
                     conn.execute(f"ALTER TABLE attachments ADD COLUMN {col}")
         # v5: external references are rebuilt below from the current RD_* config
         # (the issue-tracker reference type is now called "issue").
+        # v7: projects (shelving) from the existing project names
+        if v < 7:
+            PJ.migrate_projects(conn)   # projects table from the existing project names (idempotent)
         conn.execute("CREATE INDEX IF NOT EXISTS ix_items_project ON items(project)")
-        for (iid,) in conn.execute("SELECT id FROM items").fetchall():
-            reindex(conn, iid)
+        if v < 5:
+            for (iid,) in conn.execute("SELECT id FROM items").fetchall():
+                reindex(conn, iid)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
 
@@ -737,6 +749,10 @@ def full_item(conn, iid):
         dict(e) for e in conn.execute("SELECT * FROM events WHERE item_id=? ORDER BY id", (iid,))
     ]
     d.update(relations(conn, iid))
+    d["project_info"] = PJ.project_info(
+        conn.execute("SELECT * FROM projects WHERE name=?", (d["project"],)).fetchone())
+    d["shelved"] = bool(d["project_info"] and d["project_info"]["shelved"])
+    d["filed_shelved"] = bool(d.get("filed_shelved"))
     return d
 
 
@@ -1093,6 +1109,24 @@ def session_info(h):
     h.send_json({"owner": via is not None, "via": via})
 
 
+def shelved_mode(h, project=None):
+    """shelved= hide (default) | include | only. Filtering on a project shows it even
+    when shelved: shelved items stay reachable through a filter."""
+    m = (h.query.get("shelved") or "").lower() or ("include" if project else "hide")
+    if m not in ("hide", "include", "only"):
+        raise ApiError(400, "shelved must be hide, include or only")
+    return m
+
+
+def odds_brief(o):
+    return {"level": o["level"], "label": o["label"], "p": o["p"], "class": o["class"],
+            "low": o["low"]} if o else None
+
+
+def chain_brief(c):
+    return {k: c[k] for k in ("blocker", "via", "label", "text", "blocker_title")} if c else None
+
+
 @route("GET", r"/api/items")
 def list_items(h):
     q, args = "SELECT * FROM items WHERE 1=1", []
@@ -1109,6 +1143,7 @@ def list_items(h):
     if proj:
         q += " AND project=?"
         args.append(proj)
+    smode = shelved_mode(h, proj)
     if h.query.get("kind"):
         q += " AND kind=?"
         args.append(h.query["kind"])
@@ -1123,8 +1158,18 @@ def list_items(h):
     try:
         items = []
         obm = open_blockers_map(conn)
+        shelved = PJ.shelved_names(conn)
+        odds, chains = ODDS.get(conn)
+        hidden = 0
         for r in conn.execute(q, args):
+            is_sh = r["project"] in shelved
+            if (smode == "hide" and is_sh) or (smode == "only" and not is_sh):
+                hidden += is_sh
+                continue
             d = item_row(r)
+            d["shelved"] = is_sh
+            d["odds"] = odds_brief(odds.get(r["id"]))
+            d["route_around"] = chain_brief(chains.get(r["id"]))
             d.pop("body", None)
             iid = d["id"]
             d["n_comments"] = conn.execute(
@@ -1137,11 +1182,17 @@ def list_items(h):
             d["open_blockers"] = obm.get(iid, [])
             items.append(d)
         counts = {s: 0 for s in STATUSES}
-        for r in conn.execute("SELECT status, COUNT(*) FROM items GROUP BY status"):
-            counts[r[0]] = r[1]
+        shelved_counts = {s: 0 for s in STATUSES}
+        for r in conn.execute("SELECT project, status, COUNT(*) FROM items GROUP BY project, status"):
+            sh = r[0] in shelved
+            if smode == "include" or (smode == "hide") != sh:
+                counts[r[1]] += r[2]
+            if sh:
+                shelved_counts[r[1]] += r[2]
         projects = [r[0] for r in conn.execute("SELECT DISTINCT project FROM items ORDER BY project")]
         h.send_json({"items": items, "counts": counts, "tags": projects, "projects": projects,
-                     "now": now_iso()})
+                     "shelved_projects": sorted(shelved), "shelved": smode,
+                     "hidden_shelved": hidden, "shelved_counts": shelved_counts, "now": now_iso()})
     finally:
         conn.close()
 
@@ -1152,6 +1203,9 @@ def show_item(h, iid):
     conn = db()
     try:
         d = full_item(conn, iid)
+        odds, chains = ODDS.get(conn)
+        d["odds"] = odds.get(iid)
+        d["route_around"] = chains.get(iid)
         if h.query.get("view") == "owner" and is_owner(h):
             # Owner opened the page: remember what they had seen before, then
             # mark everything as seen.
@@ -1249,9 +1303,12 @@ def changes(h):
             d = markup_summary(conn, a)
             d.update(ctx(d["item_id"]))
             markups.append(d)
+        projects = [dict(e) for e in conn.execute(
+            "SELECT * FROM project_events WHERE actor='owner' AND created>? AND created<=? ORDER BY created",
+            (since, now))]
         h.send_json({"since": since, "now": now, "answers": answers,
                      "comments": comments, "events": events, "requests": requests,
-                     "todos_done": todos_done, "markups": markups})
+                     "todos_done": todos_done, "markups": markups, "projects": projects})
     finally:
         conn.close()
 
@@ -1293,6 +1350,11 @@ def queue_state(conn, project=None):
     if project:
         q += " AND project=?"
         args.append(project)
+    else:  # shelved projects stay out of the queue unless asked for by name
+        sh = sorted(PJ.shelved_names(conn))
+        if sh:
+            q += " AND project NOT IN (%s)" % ",".join("?" * len(sh))
+            args += sh
     items, waiting = [], []
     for r in conn.execute(q, args):
         iid = r["id"]
@@ -1342,8 +1404,14 @@ def queue(h):
     try:
         items, waiting = queue_state(conn, h.query.get("project") or None)
         if h.query.get("count"):
-            todo = conn.execute("SELECT COUNT(*) FROM items WHERE kind='todo' AND status='open'").fetchone()[0]
+            sh = PJ.shelved_names(conn)
+            todo = sum(1 for (p,) in conn.execute(
+                "SELECT project FROM items WHERE kind='todo' AND status='open'") if p not in sh)
             return h.send_json({"count": len(items), "waiting": len(waiting), "todo": todo})
+        odds, chains = ODDS.get(conn)
+        for d in items:
+            d["odds"] = odds_brief(odds.get(d["id"]))
+            d["route_around"] = chain_brief(chains.get(d["id"]))
         projects = sorted({d["project"] for d in items})
         h.send_json({"items": items, "waiting": waiting, "count": len(items),
                      "projects": projects, "now": now_iso()})
@@ -1440,59 +1508,225 @@ def config(h):
     h.send_json({"pr_url_base": PR_URL_BASE, "repo": GH_REPO, "commits": bool(GIT_DIR),
                  "commit_url_base": COMMIT_URL_BASE, "issue_url": ISSUE_URL,
                  "issue_prefixes": ISSUE_PREFIXES,
-                 "statuses": STATUSES, "priorities": PRIORITIES, "kinds": KINDS})
+                 "statuses": STATUSES, "priorities": PRIORITIES, "kinds": KINDS,
+                 "project_statuses": PJ.PROJECT_STATUSES})
+
+
+def project_cards(conn):
+    """One card per project: counts, blocked items, latest activity, shelving state,
+    and the owner items waiting there with their odds."""
+    obm = open_blockers_map(conn)
+    odds, chains = ODDS.get(conn)
+    now = now_iso()
+    rows = {r["name"]: r for r in conn.execute("SELECT * FROM projects")}
+    cards = {}
+
+    def card(name):
+        return cards.setdefault(name, {
+            "project": name,
+            "counts": {"open": 0, "waiting": 0, "blocking": 0, "answered": 0,
+                       "requested": 0, "todo": 0, "done": 0, "closed": 0, "total": 0},
+            "blocked": [], "last": None, "owner_items": [], "route_around": 0})
+    for name in rows:
+        card(name)
+    for r in conn.execute("SELECT id, title, project, kind, status, priority, updated FROM items"):  # noqa
+        c = card(r["project"])
+        n = c["counts"]
+        n["total"] += 1
+        st = r["status"]
+        if st == "closed":
+            n["closed"] += 1
+        elif st == "done":
+            n["done"] += 1
+        else:
+            n["open"] += 1
+        if r["kind"] == "todo":
+            if st == "open":
+                n["todo"] += 1
+        elif st == "open":
+            n["waiting"] += 1
+            if r["priority"] == "blocking":
+                n["blocking"] += 1
+        elif st == "answered":
+            n["answered"] += 1
+        elif st in ("requested", "in_progress"):
+            n["requested"] += 1
+        if st not in FINISHED and obm.get(r["id"]):
+            c["blocked"].append({"id": r["id"], "title": r["title"], "status": st,
+                                 "priority": r["priority"], "open_blockers": obm[r["id"]]})
+        if r["id"] in odds:
+            o = odds[r["id"]]
+            c["owner_items"].append({"id": r["id"], "title": r["title"], "kind": r["kind"],
+                                     "level": o["level"], "label": o["label"], "p": o["p"], "low": o["low"]})
+        if r["id"] in chains and st not in FINISHED:
+            c["route_around"] += 1
+    for proj, c in cards.items():
+        e = conn.execute(
+            "SELECT e.item_id, e.actor, e.kind, e.created, i.title FROM events e"
+            " JOIN items i ON i.id=e.item_id WHERE i.project=?"
+            " ORDER BY e.created DESC, e.id DESC LIMIT 1", (proj,)).fetchone()
+        if e:
+            c["last"] = {"item_id": e["item_id"], "title": e["title"], "actor": e["actor"],
+                         "kind": e["kind"], "created": e["created"]}
+        info = PJ.project_info(rows.get(proj), now) or {"status": "active", "shelved": False}
+        c.update({k: info.get(k) for k in (
+            "description", "status", "shelved", "shelve_reason", "blocker", "blocker_item", "shelved_at",
+            "shelved_days", "revisit_on", "revisit_due", "back_from_shelf", "created")})
+        c["idle_days"] = round(PJ._days_between(c["last"]["created"], now), 1) if c["last"] else None
+        if c.get("blocker_item"):
+            bi = conn.execute("SELECT id, title, status, kind FROM items WHERE id=?",
+                              (c["blocker_item"],)).fetchone()
+            c["blocker_item_info"] = dict(bi) if bi else None
+            if bi and bi["id"] in odds:
+                c["blocker_item_info"]["odds"] = odds_brief(odds[bi["id"]])
+        c["owner_items"].sort(key=lambda x: x["p"]["7"])
+        c["stale_owner_items"] = sum(1 for x in c["owner_items"] if x["low"])
+    out = list(cards.values())
+    # newest activity first within equal urgency
+    out.sort(key=lambda c: c["last"]["created"] if c["last"] else "", reverse=True)
+    out.sort(key=lambda c: (-c["counts"]["blocking"], -(c["counts"]["waiting"]
+                            + c["counts"]["requested"]), c["counts"]["open"] == 0))
+    return out
 
 
 @route("GET", r"/api/projects")
 def projects_rollup(h):
-    """One card per project: counts, blocked items, most recent activity."""
+    """One card per project (active first, shelved after): counts, blocked items,
+    most recent activity, shelving state, owner items with odds."""
     conn = db()
     try:
-        obm = open_blockers_map(conn)
-        cards = {}
-        for r in conn.execute("SELECT id, title, project, kind, status, priority, updated FROM items"):  # noqa
-            c = cards.setdefault(r["project"], {
-                "project": r["project"],
-                "counts": {"open": 0, "waiting": 0, "blocking": 0, "answered": 0,
-                           "requested": 0, "todo": 0, "done": 0, "closed": 0, "total": 0},
-                "blocked": [], "last": None})
-            n = c["counts"]
-            n["total"] += 1
-            st = r["status"]
-            if st == "closed":
-                n["closed"] += 1
-            elif st == "done":
-                n["done"] += 1
-            else:
-                n["open"] += 1
-            if r["kind"] == "todo":
-                if st == "open":
-                    n["todo"] += 1
-            elif st == "open":
-                n["waiting"] += 1
-                if r["priority"] == "blocking":
-                    n["blocking"] += 1
-            elif st == "answered":
-                n["answered"] += 1
-            elif st in ("requested", "in_progress"):
-                n["requested"] += 1
-            if st not in FINISHED and obm.get(r["id"]):
-                c["blocked"].append({"id": r["id"], "title": r["title"], "status": st,
-                                     "priority": r["priority"], "open_blockers": obm[r["id"]]})
-        for proj, c in cards.items():
-            e = conn.execute(
-                "SELECT e.item_id, e.actor, e.kind, e.created, i.title FROM events e"
-                " JOIN items i ON i.id=e.item_id WHERE i.project=?"
-                " ORDER BY e.created DESC, e.id DESC LIMIT 1", (proj,)).fetchone()
-            if e:
-                c["last"] = {"item_id": e["item_id"], "title": e["title"], "actor": e["actor"],
-                             "kind": e["kind"], "created": e["created"]}
-        out = list(cards.values())
-        # newest activity first within equal urgency
-        out.sort(key=lambda c: c["last"]["created"] if c["last"] else "", reverse=True)
-        out.sort(key=lambda c: (-c["counts"]["blocking"], -(c["counts"]["waiting"]
-                                + c["counts"]["requested"]), c["counts"]["open"] == 0))
-        h.send_json({"projects": out, "now": now_iso()})
+        cards = project_cards(conn)
+        h.send_json({"projects": [c for c in cards if not c["shelved"]],
+                     "shelved": sorted([c for c in cards if c["shelved"]], key=lambda c: c["shelved_at"] or ""),
+                     "now": now_iso()})
+    finally:
+        conn.close()
+
+
+PROJECT_NAME = r"([a-z0-9][a-z0-9_-]{0,31})"
+
+
+def get_project_card(conn, name):
+    for c in project_cards(conn):
+        if c["project"] == name:
+            c["events"] = [dict(e) for e in conn.execute(
+                "SELECT * FROM project_events WHERE project=? ORDER BY id", (name,))]
+            return c
+    raise ApiError(404, f"no project {name}")
+
+
+@route("GET", r"/api/projects/" + PROJECT_NAME)
+def show_project(h, name):
+    conn = db()
+    try:
+        h.send_json(get_project_card(conn, name))
+    finally:
+        conn.close()
+
+
+def _project_write(h, name, fn):
+    b = h.json_body()
+    # "owner" needs the owner credential (sign-in cookie or bearer token), like every owner action
+    actor = resolve_actor(h, b.get("author") or h.query.get("author"))
+    ts = now_iso()
+    with _write_lock:
+        conn = db()
+        try:
+            if not conn.execute("SELECT 1 FROM projects WHERE name=?", (name,)).fetchone() and \
+                    not conn.execute("SELECT 1 FROM items WHERE project=?", (name,)).fetchone():
+                raise ApiError(404, f"no project {name}")
+            try:
+                fn(conn, b, actor, ts)
+            except LookupError as e:
+                raise ApiError(404, str(e))
+            except ValueError as e:
+                raise ApiError(400, str(e))
+            conn.commit()
+            ODDS.clear()
+            d = get_project_card(conn, name)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    h.send_json(d)
+
+
+@route("POST", r"/api/projects/" + PROJECT_NAME + r"/shelve")
+def shelve_project(h, name):
+    """{reason (required), blocker?, blocker_item? (D-n), revisit_on? (YYYY-MM-DD), author?}"""
+    def do(conn, b, actor, ts):
+        bi = parse_ids(b.get("blocker_item")) if b.get("blocker_item") not in (None, "") else []
+        if bi:
+            get_item(conn, bi[0])
+        PJ.shelve(conn, name, b.get("reason"), actor, ts, blocker=b.get("blocker") or "",
+                  blocker_item=bi[0] if bi else None, revisit_on=b.get("revisit_on"))
+    _project_write(h, name, do)
+
+
+@route("POST", r"/api/projects/" + PROJECT_NAME + r"/unshelve")
+def unshelve_project(h, name):
+    """{note?, author?}: back to active; the card notes how long it was shelved."""
+    _project_write(h, name, lambda conn, b, actor, ts: PJ.unshelve(conn, name, actor, ts, str(b.get("note") or "").strip()))
+
+
+def update_project_impl(h, name):
+    """{description?, blocker?, blocker_item? (D-n or null), revisit_on? (date or null), shelve_reason?}"""
+    def do(conn, b, actor, ts):
+        PJ.ensure_project(conn, name, actor, ts)
+        sets = {}
+        for k in ("description", "blocker", "shelve_reason"):
+            if k in b:
+                sets[k] = str(b[k] or "").strip()
+        if "blocker_item" in b:
+            bi = parse_ids(b["blocker_item"]) if b["blocker_item"] not in (None, "", "none") else []
+            if bi:
+                get_item(conn, bi[0])
+            sets["blocker_item"] = bi[0] if bi else None
+        if "revisit_on" in b:
+            sets["revisit_on"] = PJ.validate_date(b["revisit_on"])
+        if not sets:
+            raise ValueError("nothing to update")
+        conn.execute("UPDATE projects SET " + ", ".join(f"{k}=?" for k in sets) + ", updated=? WHERE name=?",
+                     (*sets.values(), ts, name))
+        PJ.log_project_event(conn, name, actor, "updated", ", ".join(sets), ts)
+    _project_write(h, name, do)
+
+
+route("PATCH", r"/api/projects/" + PROJECT_NAME)(update_project_impl)
+route("POST", r"/api/projects/" + PROJECT_NAME + r"/update")(update_project_impl)
+
+
+@route("GET", r"/api/odds")
+def odds_api(h):
+    """Owner odds for every item waiting on the owner, the dependency chains through
+    low-odds items, and projects that look dead or blocked. ?project= ?item= filter."""
+    conn = db()
+    try:
+        odds, chains = ODDS.get(conn)
+        shelved = PJ.shelved_names(conn)
+        proj = h.query.get("project")
+        item = parse_ids(h.query.get("item"))[0] if h.query.get("item") else None
+        items = [o for o in odds.values() if (not proj or o["project"] == proj) and (not item or o["id"] == item)]
+        items.sort(key=lambda o: o["p"]["7"])
+        for o in items:
+            o["shelved"] = o["project"] in shelved
+        titles = summaries(conn, chains.keys())
+        ch = []
+        for iid, c in chains.items():
+            t = titles.get(iid)
+            if not t or (proj and t["project"] != proj) or (item and iid != item):
+                continue
+            ch.append(dict(c, id=iid, title=t["title"], project=t["project"], status=t["status"],
+                           kind=t["kind"], shelved=t["project"] in shelved))
+        ch.sort(key=lambda c: c["id"])
+        rows = conn.execute("SELECT * FROM projects").fetchall()
+        h.send_json({"items": items, "chains": ch,
+                     "stale_projects": [] if item else PJ.stale_projects(conn, rows, odds),
+                     "model": {"horizons_days": list(PJ.HORIZONS), "prior_n": PJ.PRIOR_N,
+                               "root_half_life_days": PJ.ROOT_HALF_LIFE, "low_p7": PJ.LOW_P7,
+                               "steps": [x[0] for x in PJ.STEPS], "load_buckets": PJ.LOAD_BUCKETS},
+                     "now": now_iso()})
     finally:
         conn.close()
 
@@ -1640,16 +1874,18 @@ def remove_block(conn, src, dst, actor, ts):
 
 def insert_item(conn, f, kind, author, ts, blocks=(), blocked_by=()):
     status = "requested" if kind == "workstream" else "open"
+    shelved = PJ.ensure_project(conn, f["project"], author, ts)["status"] == "shelved"
     cur = conn.execute(
         "INSERT INTO items(title, body, tag, project, kind, author, priority, status, options,"
-        " multi, created, updated, assistant_activity, owner_seen, due)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " multi, created, updated, assistant_activity, owner_seen, due, filed_shelved)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (f["title"], f.get("body", ""), f["project"], f["project"], kind, author, f["priority"],
          status, f.get("options", "[]"), f.get("multi", 0), ts, ts, ts,
-         ts if author == "owner" else None, f.get("due")),
+         ts if author == "owner" else None, f.get("due"), 1 if shelved else 0),
     )
     iid = cur.lastrowid
-    log_event(conn, iid, author, "requested" if author == "owner" else "created", "", ts)
+    log_event(conn, iid, author, "requested" if author == "owner" else "created",
+              f"filed into shelved project {f['project']}" if shelved else "", ts)
     for dst in blocks:
         add_block(conn, iid, dst, author, ts)
     for src in blocked_by:
@@ -1791,12 +2027,15 @@ def update_item_impl(h, iid):
                     "SELECT 1 FROM answers WHERE item_id=? LIMIT 1", (iid,)).fetchone():
                 what = " and ".join({"options": "options", "multi": "the multi-select flag"}[k] for k in locked)
                 raise ApiError(409, OPTIONS_LOCKED.format(iid=iid, what=what))
+            if "project" in f and f["project"] != old["project"]:
+                if PJ.ensure_project(conn, f["project"], actor, ts)["status"] == "shelved":
+                    f["filed_shelved"] = 1
             sets = ", ".join(f"{k}=?" for k in f)
             conn.execute(f"UPDATE items SET {sets} WHERE id=?", (*f.values(), iid))
             changed = [k for k in f if str(old[k]) != str(f[k])]
             if "status" in changed:
                 log_event(conn, iid, actor, "status", f"{old['status']} -> {f['status']}", ts)
-            other = [k for k in changed if k not in ("status", "tag")]
+            other = [k for k in changed if k not in ("status", "tag", "filed_shelved")]
             if other:
                 log_event(conn, iid, actor, "updated", ", ".join(other), ts)
             touch(conn, iid, actor, ts)
@@ -2341,6 +2580,10 @@ def list_todos(h):
         if h.query.get("project"):
             q += " AND project=?"
             args.append(h.query["project"])
+        smode = shelved_mode(h, h.query.get("project"))
+        shelved = PJ.shelved_names(conn)
+        odds, chains = ODDS.get(conn)
+        hidden = []
         open_, done = [], []
         done_at = dict(conn.execute(
             "SELECT item_id, MAX(created) FROM events WHERE kind='done' GROUP BY item_id"))
@@ -2348,6 +2591,14 @@ def list_todos(h):
             d = {k: r[k] for k in ("id", "title", "project", "priority", "status", "due", "created",
                                    "updated", "snoozed_at")}
             d["kind"] = "todo"
+            d["shelved"] = r["project"] in shelved
+            if (smode == "hide" and d["shelved"]) or (smode == "only" and not d["shelved"]):
+                if r["status"] == "open" and d["shelved"]:
+                    hidden.append(r["id"])
+                continue
+            d["filed_shelved"] = bool(r["filed_shelved"])
+            d["odds"] = odds_brief(odds.get(r["id"]))
+            d["route_around"] = chain_brief(chains.get(r["id"]))
             d["open_blockers"] = obm.get(r["id"], [])
             d["n_comments"] = conn.execute("SELECT COUNT(*) FROM comments WHERE item_id=?",
                                            (r["id"],)).fetchone()[0]
@@ -2358,7 +2609,8 @@ def list_todos(h):
                 done.append(d)
         open_.sort(key=lambda d: (PRIO_RANK.get(d["priority"], 9), d["due"] or "9999", d["created"]))
         done.sort(key=lambda d: d["done_at"], reverse=True)
-        h.send_json({"open": open_, "done": done, "count": len(open_), "now": now_iso()})
+        h.send_json({"open": open_, "done": done, "count": len(open_), "hidden_shelved": len(hidden),
+                     "shelved_projects": sorted(shelved), "now": now_iso()})
     finally:
         conn.close()
 

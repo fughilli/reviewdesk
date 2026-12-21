@@ -17,3 +17,5 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Smoke test (starts its own server on a free port with a temp data dir)
         run: python3 tests/smoke_test.py
+      - name: Projects, shelving and owner-odds tests
+        run: python3 tests/test_projects.py

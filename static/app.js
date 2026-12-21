@@ -73,6 +73,22 @@
     return '<span class="badge due' + (late ? " overdue" : it.due === today ? " today" : "") + '" title="' + esc("Due " + it.due + (late ? " (overdue)" : "")) + '">' + esc(late ? "overdue · " + label.slice(4) : label) + "</span>";
   }
   const dref = (id) => "D-" + id;
+  const pct = (x) => Math.round(100 * x) + "%";
+  // Owner odds (server: projects.py): likely / week / maybe / stale, with the numbers on hover.
+  function oddsBadge(o) {
+    if (!o) return "";
+    const t = "Odds you get to this: " + pct(o.p["1"]) + " within a day, " + pct(o.p["7"]) + " within a week, " + pct(o.p["30"]) + " within 30 days (" + o.class + ", from past desk items)";
+    return '<span class="badge odds o-' + esc(o.level) + '" title="' + esc(t) + '">' + esc(o.label) + "</span>";
+  }
+  function routeBadge(ra, asLink) {
+    if (!ra) return "";
+    const text = "Route around " + dref(ra.blocker);
+    const title = "Waits on " + ra.via.map(dref).join(" → ") + " (" + ra.label + "). Agents should find a way around it.";
+    if (asLink) return '<a class="badge route" href="/item/' + ra.blocker + '" data-nav title="' + esc(title) + '">' + esc(text) + "</a>";
+    return '<span class="badge route" title="' + esc(title) + '">' + esc(text) + "</span>";
+  }
+  const shelfBadges = (it) => (it.shelved ? '<span class="badge shelved" title="Its project is shelved">shelved</span>' : "") +
+    (it.filed_shelved ? '<span class="badge shelved" title="Filed while its project was shelved">filed while shelved</span>' : "");
   function blockedBadge(ids, asLink) {
     if (!ids || !ids.length) return "";
     const text = "Blocked by " + dref(ids[0]) + (ids.length > 1 ? " +" + (ids.length - 1) : "");
@@ -231,7 +247,7 @@
   }
 
   // ---------------------------------------------------------------- inbox
-  const filt = Object.assign({ status: "open", tag: "", priority: "", q: "", group: "priority" }, store.get("filters", {}));
+  const filt = Object.assign({ status: "open", tag: "", priority: "", q: "", group: "priority", shelved: false }, store.get("filters", {}));
   if (!TABS[filt.status] && !HIDDEN_TABS[filt.status]) filt.status = "open";
 
   function itemRow(it, opts = {}) {
@@ -243,7 +259,7 @@
       '<a href="/item/' + it.id + '" data-nav>' +
       '<span class="l1">' + (it.is_new ? '<span class="dot" title="new activity"></span>' : "") +
       '<span class="title">' + esc(it.title) + "</span></span>" +
-      '<span class="l2">' + blockedBadge(it.open_blockers) + kindBadge(it) + dueBadge(it) + prioBadge(it.priority) + badge("tag", it.project) +
+      '<span class="l2">' + blockedBadge(it.open_blockers) + routeBadge(it.route_around) + kindBadge(it) + dueBadge(it) + oddsBadge(it.odds) + prioBadge(it.priority) + badge("tag", it.project) + shelfBadges(it) +
       (opts.showStatus || it.status !== "open" ? statusBadge(it.status) : "") +
       '<span class="meta">' + dref(it.id) + (it.updated ? " · " + timeEl(it.updated) : "") + (meta.length ? " · " + esc(meta.join(" · ")) : "") + "</span></span></a></li>";
   }
@@ -253,7 +269,7 @@
     document.title = "Review Desk";
     let data;
     try {
-      data = await api("/api/items?status=" + encodeURIComponent(statusQuery(filt.status)));
+      data = await api("/api/items?status=" + encodeURIComponent(statusQuery(filt.status)) + (filt.shelved ? "&shelved=include" : ""));
     } catch (e) {
       main.innerHTML = '<p class="error">Could not load items: ' + esc(e.message) + "</p>";
       return;
@@ -274,8 +290,10 @@
     const statusTabs = tabs.map((s) =>
       '<button class="tab' + (filt.status === s ? " on" : "") + '" data-status="' + s + '">' + s +
       (tabN[s] !== undefined ? ' <span class="n">' + tabN[s] + "</span>" : "") + "</button>").join("");
+    const shelvedSet = new Set(data.shelved_projects || []);
     const tagChips = ['<button class="chip' + (!filt.tag ? " on" : "") + '" data-tag="">all projects</button>']
-      .concat(Object.keys(tagCounts).sort().map((t) => '<button class="chip' + (filt.tag === t ? " on" : "") + '" data-tag="' + esc(t) + '">' + esc(t) + ' <span class="n">' + tagCounts[t] + "</span></button>")).join("");
+      .concat(Object.keys(tagCounts).sort().map((t) => '<button class="chip' + (filt.tag === t ? " on" : "") + (shelvedSet.has(t) ? " is-shelved" : "") + '" data-tag="' + esc(t) + '"' +
+        (shelvedSet.has(t) ? ' title="Shelved project"' : "") + ">" + esc(t) + (shelvedSet.has(t) ? ' <span class="muted">shelved</span>' : "") + ' <span class="n">' + tagCounts[t] + "</span></button>")).join("");
 
     let html = '<section class="filters">' +
       '<div class="tabs" role="tablist">' + statusTabs + "</div>" +
@@ -284,6 +302,12 @@
       '<select id="group" aria-label="Group by"><option value="priority"' + (filt.group === "priority" ? " selected" : "") + '>group: priority</option><option value="tag"' + (filt.group === "tag" ? " selected" : "") + ">group: project</option><option value=\"none\"" + (filt.group === "none" ? " selected" : "") + ">no grouping</option></select></div>" +
       '<div class="chips" aria-label="Project">' + tagChips + "</div></section>";
     if (nNew) html += '<p class="newnote"><span class="dot"></span>' + nNew + " item" + (nNew > 1 ? "s" : "") + " with new activity since you last looked</p>";
+    if (!filt.tag && (data.hidden_shelved || filt.shelved)) {
+      html += '<p class="shelfnote">' + (filt.shelved
+        ? "Showing items of shelved projects too."
+        : data.hidden_shelved + " item" + (data.hidden_shelved > 1 ? "s" : "") + " in shelved projects (" + esc(data.shelved_projects.join(", ")) + ") are hidden.") +
+        ' <button type="button" class="link" id="shelf-toggle">' + (filt.shelved ? "Hide them" : "Show them") + "</button></p>";
+    }
 
     state.list = items.map((it) => it.id);
     if (!items.length) {
@@ -311,6 +335,8 @@
     $$(".tab", main).forEach((b) => (b.onclick = () => { filt.status = b.dataset.status; saveFilt(); showInbox(); }));
     $$(".chip", main).forEach((b) => (b.onclick = () => { filt.tag = b.dataset.tag; saveFilt(); showInbox(); }));
     $("#prio").onchange = (e) => { filt.priority = e.target.value; saveFilt(); showInbox(); };
+    const st = $("#shelf-toggle");
+    if (st) st.onclick = () => { filt.shelved = !filt.shelved; saveFilt(); showInbox(); };
     $("#group").onchange = (e) => { filt.group = e.target.value; saveFilt(); showInbox(); };
     const qi = $("#q");
     qi.oninput = () => { filt.q = qi.value; saveFilt(); clearTimeout(qi._t); qi._t = setTimeout(() => showInbox().then(() => { const n = $("#q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }), 200); };
@@ -333,16 +359,34 @@
     document.title = "Projects · Review Desk";
     let d;
     try { d = await api("/api/projects"); } catch (e) { main.innerHTML = '<p class="error">' + esc(e.message) + "</p>"; return; }
+    if (state.view !== "projects") return;
     api("/api/items?status=open").then((x) => renderCounts(x.counts)).catch(() => {});
     const L = (proj, status) => "/?project=" + encodeURIComponent(proj) + "&status=" + status;
-    let html = '<header class="pagehead"><h1>Projects</h1><p class="muted">Every project with items on the desk. Tap a number to see those items.</p></header>';
-    if (!d.projects.length) html += '<p class="empty">No items yet.</p>';
+    const stat = (label, val, href, cls) => '<a class="stat' + (cls && val ? " " + cls : "") + (val ? "" : " zero") + '" href="' + href + '" data-nav><span class="sv">' + val + '</span><span class="sl">' + label + "</span></a>";
+    const ownerRows = (c) => {
+      const low = c.owner_items.filter((x) => x.low);
+      if (!low.length) return "";
+      return '<h3>Unlikely to get done soon</h3><ul class="mini">' + low.slice(0, 3).map((x) =>
+        '<li><a href="/item/' + x.id + '" data-nav><span class="mref">' + dref(x.id) + "</span> " + esc(x.title) + "</a> " + oddsBadge(x) + "</li>").join("") + "</ul>" +
+        (low.length > 3 ? '<p class="more">+' + (low.length - 3) + " more</p>" : "");
+    };
+    const lastLine = (c) => {
+      if (!c.last) return '<p class="last muted">No activity yet.</p>';
+      const who = c.last.actor === "owner" ? "you" : "assistant";
+      return '<p class="last">Last: <a href="/item/' + c.last.item_id + '" data-nav>' + dref(c.last.item_id) + "</a> " +
+        esc(c.last.title.length > 60 ? c.last.title.slice(0, 58) + "…" : c.last.title) + ' <span class="muted">· ' + esc(who + " " + c.last.kind) + " · " + timeEl(c.last.created) + "</span></p>";
+    };
+    let html = '<header class="pagehead"><h1>Projects</h1><p class="muted">Every project with items on the desk. Tap a number to see those items. Shelve a project you are not working on: its items leave your inbox, review queue and to-do list until you bring it back.</p></header>';
+    if (!d.projects.length && !d.shelved.length) html += '<p class="empty">No items yet.</p>';
+    const active = d.projects.filter((c) => c.counts.open);
+    const quiet = d.projects.filter((c) => !c.counts.open);
     html += '<div class="cards">';
-    for (const c of d.projects) {
+    for (const c of active) {
       const n = c.counts;
-      const stat = (label, val, href, cls) => '<a class="stat' + (cls && val ? " " + cls : "") + (val ? "" : " zero") + '" href="' + href + '" data-nav><span class="sv">' + val + '</span><span class="sl">' + label + "</span></a>";
-      html += '<section class="card' + (n.blocking ? " urgent" : "") + '"><h2><a href="' + L(c.project, "active") + '" data-nav>' + esc(c.project) + "</a>" +
-        (n.blocking ? badge("p-blocking", n.blocking + " blocking") : "") + "</h2>" +
+      html += '<section class="card' + (n.blocking ? " urgent" : "") + '" id="p-' + esc(c.project) + '"><h2><a href="' + L(c.project, "active") + '" data-nav>' + esc(c.project) + "</a>" +
+        (n.blocking ? badge("p-blocking", n.blocking + " blocking") : "") + (c.route_around ? '<span class="badge route" title="Items waiting on a low-odds to-do">' + c.route_around + " to route around</span>" : "") + "</h2>" +
+        (c.description ? '<p class="pdesc">' + MD.inline(c.description) + "</p>" : "") +
+        (c.back_from_shelf ? '<p class="shelfnote fine">Back from the shelf ' + timeEl(c.back_from_shelf.unshelved_at) + ": " + esc(c.back_from_shelf.note) + ".</p>" : "") +
         '<div class="stats">' +
         stat("open", n.open, L(c.project, "active")) +
         stat("waiting on you", n.waiting, L(c.project, "open"), "hot") +
@@ -357,15 +401,96 @@
           '<li><a href="/item/' + b.id + '" data-nav><span class="mref">' + dref(b.id) + "</span> " + esc(b.title) + "</a> " + blockedBadge(b.open_blockers) + "</li>").join("") + "</ul>" +
           (c.blocked.length > 5 ? '<p class="more"><a href="' + L(c.project, "active") + '" data-nav>+' + (c.blocked.length - 5) + " more blocked</a></p>" : "");
       }
-      if (c.last) {
-        const who = c.last.actor === "owner" ? "you" : "assistant";
-        html += '<p class="last">Last: <a href="/item/' + c.last.item_id + '" data-nav>' + dref(c.last.item_id) + "</a> " +
-          esc(c.last.title.length > 60 ? c.last.title.slice(0, 58) + "…" : c.last.title) + ' <span class="muted">· ' + esc(who + " " + c.last.kind) + " · " + timeEl(c.last.created) + "</span></p>";
-      }
-      html += "</section>";
+      html += ownerRows(c) + lastLine(c);
+      html += '<div class="cardactions"><button type="button" class="ghost small" data-shelve="' + esc(c.project) + '">Shelve…</button></div></section>';
     }
     html += "</div>";
+    if (d.shelved.length) {
+      html += '<section class="shelf"><h2 class="shelfhead">Shelved <span class="n">' + d.shelved.length + '</span></h2><p class="muted fine">Hidden from your inbox, review queue and to-do list. Still reachable from the project filter.</p><div class="cards">';
+      for (const c of d.shelved) {
+        const n = c.counts, bi = c.blocker_item_info;
+        html += '<section class="card shelved-card' + (c.revisit_due ? " revisit" : "") + '" id="p-' + esc(c.project) + '"><h2><a href="' + L(c.project, "active") + '" data-nav>' + esc(c.project) + "</a>" +
+          badge("shelved", "shelved " + fmtDays(c.shelved_days)) + (c.revisit_due ? badge("st-hot", "revisit due") : "") + "</h2>" +
+          (c.description ? '<p class="pdesc">' + MD.inline(c.description) + "</p>" : "") +
+          '<dl class="shelfinfo"><dt>Why</dt><dd>' + MD.inline(c.shelve_reason || "") + "</dd>" +
+          (c.blocker ? "<dt>Blocker</dt><dd>" + MD.inline(c.blocker) + "</dd>" : "") +
+          (c.blocker_item ? '<dt>Blocked by</dt><dd><a href="/item/' + c.blocker_item + '" data-nav>' + dref(c.blocker_item) + "</a> " + (bi ? esc(bi.title) + " " + statusBadge(bi.status) + (bi.odds ? " " + oddsBadge(bi.odds) : "") : "") + "</dd>" : "") +
+          "<dt>Since</dt><dd>" + timeEl(c.shelved_at) + "</dd>" +
+          (c.revisit_on ? "<dt>Revisit</dt><dd>" + esc(c.revisit_on) + "</dd>" : "") + "</dl>" +
+          '<p class="muted fine"><a href="' + L(c.project, "active") + '" data-nav>' + n.open + " open item" + (n.open === 1 ? "" : "s") + "</a>" +
+          (n.todo ? " · " + n.todo + " to-do" + (n.todo === 1 ? "" : "s") : "") + "</p>" +
+          '<div class="cardactions"><button type="button" class="primary small" data-unshelve="' + esc(c.project) + '">Unshelve</button></div></section>';
+      }
+      html += "</div></section>";
+    }
+    if (quiet.length) {
+      html += '<details class="tdone quiet"><summary>No open items (' + quiet.length + ")</summary><ul class=\"qlist\">" + quiet.map((c) =>
+        '<li><a href="' + L(c.project, "all") + '" data-nav>' + esc(c.project) + "</a> " + (c.counts.total ? '<span class="muted fine">' + c.counts.total + " item" + (c.counts.total === 1 ? "" : "s") + (c.last ? " · last " + timeEl(c.last.created) : "") + "</span>" : "") + "</li>").join("") + "</ul></details>";
+    }
+    html += '<div id="qtoast" class="qtoast" role="status" aria-live="polite" hidden><span class="qtmsg"></span><button type="button" class="qtundo">Undo</button><span class="qtbar"></span></div>';
     main.innerHTML = html;
+    $$("[data-shelve]", main).forEach((b) => (b.onclick = () => shelveDialog(b.dataset.shelve)));
+    $$("[data-unshelve]", main).forEach((b) => (b.onclick = () => unshelveProject(b.dataset.unshelve, d.shelved.find((c) => c.project === b.dataset.unshelve), b)));
+    if (location.hash) { const t = document.getElementById(location.hash.slice(1)); if (t) t.scrollIntoView({ block: "start" }); }
+  }
+
+  function shelveDialog(name, prefill) {
+    let dlg = $("#shelve-dlg");
+    if (!dlg) {
+      dlg = document.createElement("dialog");
+      dlg.id = "shelve-dlg";
+      dlg.className = "shelvedlg";
+      document.body.appendChild(dlg);
+    }
+    const p = prefill || {};
+    dlg.innerHTML = '<form method="dialog" class="shelveform" novalidate><h2>Shelve <span class="mono">' + esc(name) + "</span></h2>" +
+      '<p class="muted fine">Its items leave your inbox, review queue and to-do list; they stay reachable from the project filter. New items filed into it are marked.</p>' +
+      '<div class="field"><label for="sh-reason">Why are you shelving it?</label><textarea id="sh-reason" rows="3" required placeholder="e.g. Not working on this until the v2 launch">' + esc(p.reason || "") + "</textarea></div>" +
+      '<div class="field"><label for="sh-blocker">What is it waiting on? <span class="muted">(optional)</span></label><input id="sh-blocker" autocomplete="off" placeholder="e.g. parts to arrive" value="' + esc(p.blocker || "") + '"></div>' +
+      '<div class="field"><label for="sh-item">Blocking desk item <span class="muted">(optional)</span></label><input id="sh-item" autocomplete="off" placeholder="D-42" value="' + esc(p.blocker_item ? dref(p.blocker_item) : "") + '"></div>' +
+      '<div class="field"><label for="sh-revisit">Revisit on <span class="muted">(optional)</span></label><input id="sh-revisit" type="date" value="' + esc(p.revisit_on || "") + '"></div>' +
+      '<div class="formrow actions"><button type="button" class="ghost" id="sh-cancel">Cancel</button><button type="submit" class="primary" id="sh-go">Shelve project</button></div></form>';
+    dlg.showModal();
+    $("#sh-reason", dlg).focus();
+    $("#sh-cancel", dlg).onclick = () => dlg.close();
+    $("form", dlg).onsubmit = async (e) => {
+      e.preventDefault();
+      const reason = $("#sh-reason", dlg).value.trim();
+      if (!reason) { $("#sh-reason", dlg).focus(); return toast("Say why it is shelved", "err"); }
+      const ids = parseIds($("#sh-item", dlg).value);
+      if (ids.bad.length) { $("#sh-item", dlg).focus(); return toast("Blocking item: use D-123", "err"); }
+      const body = { reason, blocker: $("#sh-blocker", dlg).value.trim(), revisit_on: $("#sh-revisit", dlg).value || null, author: "owner" };
+      if (ids.ids.length) body.blocker_item = ids.ids[0];
+      const btn = $("#sh-go", dlg);
+      btn.disabled = true;
+      try {
+        await api("/api/projects/" + encodeURIComponent(name) + "/shelve", { method: "POST", json: body });
+        dlg.close();
+        await showProjects();
+        refreshQueueCount();
+        qToast("Shelved " + name, UNDO_MS, () => unshelveProject(name, null, null, true));
+      } catch (err) {
+        btn.disabled = false;
+        toast("Failed: " + err.message, "err");
+      }
+    };
+  }
+
+  async function unshelveProject(name, card, btn, isUndo) {
+    if (btn) btn.disabled = true;
+    try {
+      const c = await api("/api/projects/" + encodeURIComponent(name) + "/unshelve", { method: "POST", json: { author: "owner" } });
+      await showProjects();
+      refreshQueueCount();
+      if (isUndo) return toast("Back to active: " + name);
+      const note = c.back_from_shelf ? " (" + c.back_from_shelf.note + ")" : "";
+      qToast("Unshelved " + name + note, UNDO_MS, card ? () => api("/api/projects/" + encodeURIComponent(name) + "/shelve", {
+        method: "POST", json: { reason: card.shelve_reason, blocker: card.blocker, blocker_item: card.blocker_item, revisit_on: card.revisit_on, author: "owner" },
+      }).then(showProjects).then(refreshQueueCount).catch((e) => toast("Failed: " + e.message, "err")) : null);
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      toast("Failed: " + e.message, "err");
+    }
   }
 
   // ------------------------------------------------------- new workstream
@@ -376,7 +501,7 @@
     let items = [];
     let projects = [];
     try {
-      const d = await api("/api/items?status=all");
+      const d = await api("/api/items?status=all&shelved=include");
       items = d.items;
       projects = d.projects || d.tags || [];
       renderCounts(d.counts);
@@ -509,7 +634,7 @@
 
     let html = '<nav class="crumbs"><a href="/" data-nav>← Inbox</a><span class="pager"></span></nav>';
     html += '<article class="item-page"><header><h1>' + MD.inline(it.title) + "</h1>" +
-      '<div class="l2">' + blockedBadge(it.open_blockers, true) + kindBadge(it) + prioBadge(it.priority) + badge("tag", it.project) + statusBadge(it.status) +
+      '<div class="l2">' + blockedBadge(it.open_blockers, true) + routeBadge(it.route_around, true) + kindBadge(it) + oddsBadge(it.odds) + prioBadge(it.priority) + badge("tag", it.project) + shelfBadges(it) + statusBadge(it.status) +
       '<span class="meta">' + dref(it.id) + " · " + (isWs ? "requested by you " : "created ") + timeEl(it.created) + " · updated " + timeEl(it.updated) + "</span></div></header>";
     if (isWs) {
       const claim = [...it.events].reverse().find((e) => e.kind === "claimed");
@@ -519,9 +644,26 @@
     } else if (seen && it.assistant_activity > seen) html += '<p class="newnote"><span class="dot"></span>Updated since your last visit (' + esc(when(seen)) + "). New parts are marked.</p>";
     else if (!seen) html += '<p class="newnote"><span class="dot"></span>First time you are seeing this item.</p>';
     if (opts.confirm && isWs) html += '<div class="confirm"><strong>✓ ' + esc(opts.confirm) + "</strong></div>";
+    const pi = it.project_info;
+    if (pi && pi.shelved) {
+      html += '<div class="shelfbanner"><strong>Project ' + esc(pi.name) + " is shelved</strong> (" + esc(fmtDays(pi.shelved_days)) + "): " + MD.inline(pi.shelve_reason) +
+        (pi.blocker ? '<br><span class="muted">Blocker:</span> ' + MD.inline(pi.blocker) : "") +
+        (pi.blocker_item ? '<br><span class="muted">Blocked by</span> <a href="/item/' + pi.blocker_item + '" data-nav>' + dref(pi.blocker_item) + "</a>" : "") +
+        '<br><span class="muted">This item stays out of your inbox, review queue and to-do list until the project is unshelved' +
+        (it.filed_shelved ? "; it was filed while the project was shelved" : "") + '.</span> <a href="/projects#p-' + esc(pi.name) + '" data-nav>Projects</a></div>';
+    } else if (pi && pi.back_from_shelf) {
+      html += '<p class="shelfnote">Back from the shelf ' + timeEl(pi.back_from_shelf.unshelved_at) + ": " + esc(pi.back_from_shelf.note) + ".</p>";
+    }
+    if (it.route_around) {
+      html += '<div class="routebanner"><strong>Waits on a to-do you are unlikely to get to soon:</strong> ' +
+        it.route_around.via.map((x) => '<a href="/item/' + x + '" data-nav>' + dref(x) + "</a>").join(" → ") + " (" + esc(it.route_around.label) + ")." +
+        '<br><span class="muted">Agents should look for a way around it rather than wait.</span></div>';
+    }
 
     html += '<div class="md body">' + (it.body ? MD.render(it.body) : '<p class="muted">(no description)</p>') + "</div>";
     if (itemAtts.length) html += '<section class="atts"><h2>Attachments</h2>' + renderAtts(itemAtts, isNew, newTag, it.attachments) + "</section>";
+
+    if (it.odds) html += oddsPanel(it.odds);
 
     if (it.blocks.length || it.blocked_by.length) {
       html += '<section class="rel"><h2>Blocking</h2>';
@@ -634,7 +776,7 @@
     // pager (direct loads have no inbox list yet: fetch the current filter's)
     if (!state.list.length) {
       try {
-        const d = await api("/api/items?status=" + encodeURIComponent(statusQuery(filt.status)));
+        const d = await api("/api/items?status=" + encodeURIComponent(statusQuery(filt.status)) + (filt.shelved ? "&shelved=include" : ""));
         state.list = d.items.filter((x) => (!filt.tag || x.project === filt.tag) && (!filt.priority || x.priority === filt.priority)).map((x) => x.id);
       } catch (e) { /* pager is optional */ }
     }
@@ -646,6 +788,28 @@
     }
     wireItem(it);
     api("/api/items?status=open").then((d) => renderCounts(d.counts)).catch(() => {});
+  }
+
+  function fmtDays(n) {
+    if (n == null) return "";
+    if (n < 1) return "under a day";
+    const k = Math.round(n);
+    return k + " day" + (k === 1 ? "" : "s");
+  }
+  // "Will you get to this?" with the empirical basis behind it (projects.py estimate()).
+  function oddsPanel(o) {
+    const cell = (b, h) => (b.n ? b.k[h] + " of " + b.n : "none");
+    return '<section class="oddspanel"><h2>Odds you get to this</h2>' +
+      '<div class="oddsnums">' + [["1", "within a day"], ["7", "within a week"], ["30", "within 30 days"]].map(([h, l]) =>
+        '<div class="onum' + (h === "7" ? " o-" + esc(o.level) : "") + '"><span class="ov">' + pct(o.p[h]) + '</span><span class="ol">' + l + "</span></div>").join("") + "</div>" +
+      '<p class="muted fine">' + esc(o.label) + " · " + (o.class === "decision" ? "a decision" : o.class === "physical" ? "a hands-on task" + (o.class_words.length ? " (" + esc(o.class_words.join(", ")) + ")" : "") : "an at-the-keyboard task") +
+      " · waiting " + esc(fmtDays(o.age_days)) + "</p>" +
+      '<details class="oddsbasis"><summary>How this is worked out</summary>' +
+      '<p class="fine">Past desk items like this one that were still waiting at the same age' + (o.conditioned_age_days < o.age_days - 0.5 ? " (" + esc(fmtDays(o.conditioned_age_days)) + ": few items ever waited longer)" : "") +
+      ", and how many you then did. Each row narrows the comparison; a thin row barely moves the estimate.</p>" +
+      '<div class="tablewrap"><table class="basis"><thead><tr><th>Compared with</th><th>Waiting</th><th class="c1">Done in 1 d</th><th>Done in 7 d</th><th>Estimate (7 d)</th></tr></thead><tbody>' +
+      o.basis.map((b) => "<tr><td>" + esc(b.value) + "</td><td>" + b.n + "</td><td class=\"c1\">" + cell(b, "1") + "</td><td>" + cell(b, "7") + "</td><td>" + pct(b.p["7"]) + "</td></tr>").join("") +
+      "</tbody></table></div></details></section>";
   }
 
   function miniRow(x) {
@@ -904,7 +1068,11 @@
     document.title = "To do · Review Desk";
     const project = new URLSearchParams(location.search).get("project") || "";
     let d;
-    try { d = await api("/api/todos" + (project ? "?project=" + encodeURIComponent(project) : "")); } catch (e) {
+    const withShelved = new URLSearchParams(location.search).get("shelved") === "include";
+    const tq = new URLSearchParams();
+    if (project) tq.set("project", project);
+    if (withShelved) tq.set("shelved", "include");
+    try { d = await api("/api/todos" + (tq.toString() ? "?" + tq : "")); } catch (e) {
       main.innerHTML = '<p class="error">' + esc(e.message) + "</p>"; return;
     }
     const groups = new Map();
@@ -917,12 +1085,16 @@
     const row = (t, done) => '<li class="trow' + (done ? " is-done" : "") + '" data-id="' + t.id + '">' +
       '<button type="button" class="tcheck" data-id="' + t.id + '" aria-pressed="' + (done ? "true" : "false") + '" aria-label="' + esc((done ? "Reopen " : "Mark done: ") + dref(t.id) + " " + t.title) + '" title="' + (done ? "Reopen" : "Mark done") + '"></button>' +
       '<a class="tmain" href="/item/' + t.id + '" data-nav><span class="ttitle">' + esc(t.title) + "</span>" +
-      '<span class="l2">' + (done ? "" : blockedBadge(t.open_blockers)) + dueBadge(t) + (done ? "" : prioBadge(t.priority)) +
-      (project || done ? badge("tag", t.project) : "") + '<span class="meta">' + dref(t.id) + (t.n_comments ? " · " + t.n_comments + " comment" + (t.n_comments > 1 ? "s" : "") : "") +
+      '<span class="l2">' + (done ? "" : blockedBadge(t.open_blockers) + routeBadge(t.route_around) + oddsBadge(t.odds)) + dueBadge(t) + (done ? "" : prioBadge(t.priority)) +
+      (project || done ? badge("tag", t.project) : "") + shelfBadges(t) + '<span class="meta">' + dref(t.id) + (t.n_comments ? " · " + t.n_comments + " comment" + (t.n_comments > 1 ? "s" : "") : "") +
       (done && t.done_at ? " · done " + timeEl(t.done_at) : "") + "</span></span></a></li>";
     let html = '<header class="pagehead"><h1>To do</h1><p class="muted">Things the agents need you to do. Tap the circle when one is done.</p></header>' +
       (project ? '<p class="qfilter">Project <strong>' + esc(project) + '</strong> · <a href="/todo" data-nav>all projects</a></p>' : "");
     if (!d.open.length) html += '<div class="qdone"><div class="qcheck" aria-hidden="true">✓</div><h2>Nothing to do</h2><p class="muted">The agents have nothing waiting on you here.</p></div>';
+    if (!project && (d.hidden_shelved || withShelved)) {
+      html += '<p class="shelfnote">' + (withShelved ? "Including to-dos of shelved projects." : d.hidden_shelved + " to-do" + (d.hidden_shelved > 1 ? "s" : "") + " in shelved projects are hidden.") +
+        ' <a href="/todo' + (withShelved ? "" : "?shelved=include") + '" data-nav>' + (withShelved ? "Hide them" : "Show them") + "</a></p>";
+    }
     for (const p of order) {
       const g = groups.get(p);
       html += '<section class="tgroup"><h2><a href="/todo?project=' + encodeURIComponent(p) + '" data-nav>' + esc(p) + '</a> <span class="n">' + g.length + '</span></h2><ul class="tlist">' + g.map((t) => row(t, false)).join("") + "</ul></section>";
@@ -1071,7 +1243,7 @@
       '<div class="l2">' + blockedBadge(it.open_blockers, true) +
       (it.blocks.length ? '<a class="badge blocks" href="/item/' + it.blocks[0].id + '" data-nav title="' + esc("Blocks " + it.blocks.map((b) => dref(b.id)).join(", ")) + '">Blocks ' +
         dref(it.blocks[0].id) + (it.blocks.length > 1 ? " +" + (it.blocks.length - 1) : "") + "</a>" : "") +
-      kindBadge(it) + dueBadge(it) + prioBadge(it.priority) + badge("tag", it.project) +
+      routeBadge(it.route_around, true) + kindBadge(it) + dueBadge(it) + oddsBadge(it.odds) + prioBadge(it.priority) + badge("tag", it.project) + shelfBadges(it) +
       '<span class="meta">' + dref(it.id) + " · opened " + timeEl(it.created) + (it.updated !== it.created ? " · updated " + timeEl(it.updated) : "") + "</span></div>";
     h += '<div class="qbody md" id="qbody">' + (it.body ? MD.render(it.body) : '<p class="muted">(no description)</p>') + "</div>" +
       '<button type="button" class="link qmore" id="qmore" hidden>Show more</button>';

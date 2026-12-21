@@ -562,3 +562,58 @@ textarea.dropping { border-color: var(--accent); box-shadow: 0 0 0 2px var(--rec
 }
 @media (max-width: 560px) { .topnav a.newws { min-width: 36px; text-align: center; font-size: 17px; line-height: 1.2; padding: 3px 8px; } }
 .card .more { margin: 8px 0 0; font-size: 13px; }
+
+/* ---- projects: shelving + owner odds (schema v6) ---------------------------- */
+.badge.odds.o-likely { background: var(--ok-bg); color: var(--ok); }
+.badge.odds.o-week { background: var(--rec-bg); color: var(--rec); }
+.badge.odds.o-maybe { background: var(--soon-bg); color: var(--soon); }
+.badge.odds.o-stale { background: var(--when-bg); color: var(--muted); border: 1px dashed var(--muted); }
+.badge.route { background: var(--new-bg); color: var(--new); border: 1px solid var(--new); font-weight: 600; text-decoration: none; }
+.badge.shelved { background: transparent; color: var(--muted); border: 1px dashed var(--muted); }
+.chip.is-shelved { border-style: dashed; color: var(--muted); }
+.fine { font-size: 13px; }
+p.fine { margin: 4px 0 8px; }
+.shelfnote { font-size: 14px; color: var(--muted); margin: 0 0 12px; }
+.shelfbanner, .routebanner { border-radius: 8px; padding: 10px 12px; margin: 12px 0 14px; font-size: 14px; line-height: 1.5; }
+.shelfbanner { background: var(--when-bg); border: 1px dashed var(--muted); }
+.routebanner { background: var(--new-bg); border: 1px solid var(--new); }
+.oddspanel { margin: 18px 0; }
+.oddsnums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; max-width: 460px; }
+.onum { display: grid; padding: 8px 10px; border-radius: 8px; background: var(--code-bg); }
+.onum .ov { font-size: 22px; font-weight: 650; line-height: 1.2; }
+.onum .ol { font-size: 12px; color: var(--muted); }
+.onum.o-likely .ov { color: var(--ok); }
+.onum.o-week .ov { color: var(--rec); }
+.onum.o-maybe .ov { color: var(--soon); }
+.onum.o-stale .ov { color: var(--muted); }
+.oddsbasis { margin-top: 6px; }
+.oddsbasis summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+.tablewrap { overflow-x: auto; }
+table.basis { border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+table.basis th, table.basis td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.basis th { color: var(--muted); font-weight: 600; }
+.pdesc { margin: -4px 0 10px; font-size: 14px; }
+.cardactions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.cardactions button { min-height: 36px; padding-left: 14px; padding-right: 14px; }
+.shelf { margin-top: 28px; }
+.shelfhead { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 4px; }
+.shelved-card { border-style: dashed; background: transparent; }
+.shelved-card.revisit { border-color: var(--new); border-style: solid; }
+.shelfinfo { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 8px; font-size: 14px; }
+.shelfinfo dt { color: var(--muted); }
+.shelfinfo dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.quiet { margin-top: 24px; }
+.quiet .qlist { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
+dialog.shelvedlg { width: min(94vw, 520px); padding: 18px 20px; }
+.shelveform { display: grid; gap: 14px; }
+.shelveform h2 { margin: 0; font-size: 18px; }
+.shelveform p { margin: 0; }
+.shelveform textarea, .shelveform input { width: 100%; font-size: 16px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.shelveform .actions { justify-content: flex-end; gap: 16px; }
+@media (max-width: 560px) {
+  .oddsnums { max-width: none; }
+  table.basis .c1 { display: none; }
+  table.basis td:first-child { white-space: normal; }
+  .cardactions button { flex: 1; }
+  .shelveform .actions button { flex: 1; min-height: 44px; }
+}

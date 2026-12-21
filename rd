@@ -76,6 +76,11 @@ def cmd_new(a):
         attach(it["id"], target, None)
     # "created #N" kept for scripts that parse it; D-N is the canonical reference.
     print(f"created #{it['id']} (D-{it['id']})  {BASE}/item/{it['id']}")
+    pi = it.get("project_info") or {}
+    if pi.get("shelved"):
+        print(f"WARNING: project {pi['name']} is SHELVED (since {pi['shelved_at'][:10]}: {pi['shelve_reason']}). "
+              f"D-{it['id']} is marked 'filed while shelved' and stays out of the owner's inbox, queue and "
+              f"to-do list until `rd project unshelve {pi['name']}`.", file=sys.stderr)
     if a.json:
         out(call("GET", f"/api/items/{it['id']}"))
 
@@ -96,6 +101,11 @@ def cmd_update(a):
         body["multi"] = a.multi == "yes"
     it = call("PATCH", f"/api/items/{a.id}", body)
     print(f"updated #{it['id']} ({it['status']})")
+    if body.get("project") or body.get("tag"):
+        pi = it.get("project_info") or {}
+        if pi.get("shelved"):
+            print(f"WARNING: project {pi['name']} is SHELVED ({pi['shelve_reason']}); D-{it['id']} is now hidden"
+                  f" from the owner's inbox.", file=sys.stderr)
 
 
 def attach(iid, target, label):
@@ -176,9 +186,9 @@ def cmd_projects(a):
     d = call("GET", "/api/projects")
     if a.json:
         return out(d)
-    for c in d["projects"]:
+    for c in d["projects"] + d.get("shelved", []):
         n = c["counts"]
-        print(f"{c['project']:<14} open {n['open']:<3} waiting {n['waiting']:<3} blocking {n['blocking']:<3}"
+        print(f"{c['project'] + (' (shelved)' if c.get('shelved') else ''):<14} open {n['open']:<3} waiting {n['waiting']:<3} blocking {n['blocking']:<3}"
               f" answered {n['answered']:<3} requests {n['requested']:<3} closed {n['closed']}")
         for b in c["blocked"]:
             print(f"    blocked: D-{b['id']} {b['title'][:60]} <- "
@@ -201,6 +211,8 @@ def cmd_delete(a):
 
 def cmd_list(a):
     q = {"status": a.status}
+    if a.shelved:
+        q["shelved"] = a.shelved
     if a.since:
         q["since"] = a.since
     if a.tag or a.project:
@@ -223,12 +235,21 @@ def cmd_list(a):
         kind = {"workstream": "request", "todo": "todo"}.get(it.get("kind"), "decision")
         if it.get("due"):
             flags.append(f"due {it['due']}")
+        if it.get("shelved"):
+            flags.append("SHELVED project")
+        if it.get("odds"):
+            flags.append(it["odds"]["label"])
+        if it.get("route_around"):
+            flags.append("ROUTE AROUND: " + it["route_around"]["text"])
         print(f"D-{it['id']:<4} {kind:<8} {it['status']:<11} {it['priority']:<9} {it['project']:<12} "
               f"{it['title'][:70]}  [{it['updated'][:16]}{'; ' + ', '.join(flags) if flags else ''}]")
     c = d["counts"]
     print(f"-- open {c['open']} / answered {c['answered']} / closed {c['closed']}"
           f" / requested {c.get('requested', 0)} / in progress {c.get('in_progress', 0)}"
           f" / done {c.get('done', 0)}")
+    if d.get("hidden_shelved"):
+        print(f"-- {d['hidden_shelved']} more in shelved projects ({', '.join(d['shelved_projects'])}):"
+              f" --shelved include")
 
 
 def cmd_show(a):
@@ -239,6 +260,19 @@ def cmd_show(a):
             "todo": "owner TODO" + (f", due {it['due']}" if it.get("due") else "")}.get(it.get("kind"), "decision")
     print(f"D-{it['id']} [{it['status']}] [{it['priority']}] [{it['project']}] {it['title']}")
     print(f"{kind}; created {it['created']}  updated {it['updated']}  owner last viewed {it['owner_seen']}")
+    pi = it.get("project_info") or {}
+    if pi.get("shelved"):
+        print(f"PROJECT SHELVED since {pi['shelved_at'][:10]} ({pi['shelved_days']} d): {pi['shelve_reason']}"
+              + (f"; blocker: {pi['blocker']}" if pi.get("blocker") else "")
+              + (f"; blocked by D-{pi['blocker_item']}" if pi.get("blocker_item") else ""))
+    if it.get("filed_shelved"):
+        print("(filed while its project was shelved)")
+    if it.get("odds"):
+        o = it["odds"]
+        print(f"Owner odds: {o['label']} (1 d {o['p']['1']:.0%}, 7 d {o['p']['7']:.0%}, 30 d {o['p']['30']:.0%};"
+              f" {o['class']}, waiting {o['age_days']} d)")
+    if it.get("route_around"):
+        print("ROUTE AROUND: " + it["route_around"]["text"])
     for label, key in (("Blocks", "blocks"), ("Blocked by", "blocked_by"), ("Mentions", "mentions"),
                        ("Mentioned by", "mentioned_by")):
         if it.get(key):
@@ -332,6 +366,122 @@ def cmd_fetch_attachment(a):
             f.write("\n")
         print(f"wrote {jdest} (markup vector JSON: {len(doc.get('shapes', []))} shapes on"
               f" #{att['markup_of']}, {doc['source']['width']}x{doc['source']['height']} px)")
+
+
+def pct(x):
+    return f"{x:.0%}"
+
+
+def cmd_project_list(a):
+    d = call("GET", "/api/projects")
+    if a.json:
+        return out(d)
+    rows = d["projects"] + ([] if a.active else d["shelved"])
+    for c in rows:
+        n = c["counts"]
+        st = "SHELVED" if c["shelved"] else "active"
+        idle = f"idle {c['idle_days']:.0f} d" if c.get("idle_days") is not None else "no activity"
+        stale = f", {c['stale_owner_items']} stale owner item(s)" if c.get("stale_owner_items") else ""
+        print(f"{c['project']:<14} {st:<8} open {n['open']:<3} waiting {n['waiting']:<3} todo {n['todo']:<3}"
+              f" {idle}{stale}")
+        if c["shelved"]:
+            extra = []
+            if c.get("blocker"):
+                extra.append(f"blocker: {c['blocker']}")
+            if c.get("blocker_item"):
+                bi = c.get("blocker_item_info") or {}
+                extra.append(f"blocked by D-{c['blocker_item']}"
+                             + (f" ({bi['odds']['label']})" if bi.get("odds") else ""))
+            if c.get("revisit_on"):
+                extra.append(f"revisit {c['revisit_on']}" + (" (DUE)" if c.get("revisit_due") else ""))
+            print(f"    shelved {c['shelved_days']} d: {c['shelve_reason']}" + ("; " + "; ".join(extra) if extra else ""))
+        elif c.get("back_from_shelf"):
+            print(f"    back from the shelf: {c['back_from_shelf']['note']}")
+
+
+def cmd_project_show(a):
+    c = call("GET", f"/api/projects/{urllib.parse.quote(a.name)}")
+    if a.json:
+        return out(c)
+    print(f"{c['project']} [{c['status']}]" + (f" - {c['description']}" if c.get("description") else ""))
+    if c["shelved"]:
+        print(f"shelved {c['shelved_at'][:10]} ({c['shelved_days']} d): {c['shelve_reason']}")
+        if c.get("blocker"):
+            print(f"blocker: {c['blocker']}")
+        if c.get("blocker_item"):
+            print(f"blocked by D-{c['blocker_item']}")
+        if c.get("revisit_on"):
+            print(f"revisit on {c['revisit_on']}" + (" (due)" if c.get("revisit_due") else ""))
+    n = c["counts"]
+    print(f"open {n['open']} · waiting on owner {n['waiting']} · to do {n['todo']} · answered {n['answered']}"
+          f" · requests {n['requested']} · closed {n['closed']}")
+    for o in c.get("owner_items", []):
+        print(f"  D-{o['id']:<5} {o['label']:<30} {o['title'][:70]}")
+    for e in c.get("events", []):
+        print(f"  [{e['created'][:16]}] {e['actor']} {e['kind']}" + (f": {e['detail']}" if e["detail"] else ""))
+
+
+def cmd_project_shelve(a):
+    body = {"reason": a.reason}
+    if a.blocker:
+        body["blocker"] = a.blocker
+    if a.blocked_by:
+        body["blocker_item"] = a.blocked_by
+    if a.revisit:
+        body["revisit_on"] = a.revisit
+    c = call("POST", f"/api/projects/{urllib.parse.quote(a.name)}/shelve", body)
+    print(f"shelved {c['project']}: {c['counts']['open']} open item(s) now hidden from the owner's inbox,"
+          f" queue and to-do list")
+
+
+def cmd_project_unshelve(a):
+    c = call("POST", f"/api/projects/{urllib.parse.quote(a.name)}/unshelve", {"note": a.note or ""})
+    note = (c.get("back_from_shelf") or {}).get("note", "")
+    print(f"unshelved {c['project']} ({note}): {c['counts']['open']} open item(s) are back")
+
+
+def cmd_project_update(a):
+    body = {}
+    for k, v in (("description", a.description), ("blocker", a.blocker), ("blocker_item", a.blocked_by),
+                 ("revisit_on", a.revisit), ("shelve_reason", a.reason)):
+        if v is not None:
+            body[k] = None if v == "none" and k in ("blocker_item", "revisit_on") else v
+    c = call("PATCH", f"/api/projects/{urllib.parse.quote(a.name)}", body)
+    print(f"updated project {c['project']} [{c['status']}]")
+
+
+def cmd_odds(a):
+    q = {}
+    if a.project:
+        q["project"] = a.project
+    if a.item:
+        q["item"] = a.item
+    d = call("GET", "/api/odds?" + urllib.parse.urlencode(q))
+    if a.json:
+        return out(d)
+    print("Odds the owner gets to each item waiting on them (1 day / 1 week / 30 days):")
+    for o in d["items"]:
+        if o["shelved"] and not a.all:
+            continue
+        print(f"  D-{o['id']:<5} {pct(o['p']['1']):>4} {pct(o['p']['7']):>4} {pct(o['p']['30']):>4}  "
+              f"{o['label']:<30} {o['class']:<8} {o['project']:<12} waiting {o['age_days']:>4} d  {o['title'][:50]}")
+        if a.basis or a.item:
+            print("         basis: " + o["basis_text"])
+    if d["chains"]:
+        print("\nItems waiting (through blocking links) on a low-odds owner item; find a way around:")
+        for c in d["chains"]:
+            if c["shelved"] and not a.all:
+                continue
+            print(f"  D-{c['id']:<5} {c['title'][:60]}\n         {c['text']}")
+    if d.get("stale_projects") and not a.item:
+        print("\nProjects that look dead or blocked (no activity for days, or only stale owner items):")
+        for p in d["stale_projects"]:
+            print(f"  {p['project']:<14} open {p['open']:<3} idle {p['idle_days']:>5} d"
+                  f"  stale owner items {p['stale_owner_items']}/{p['owner_items']}")
+    m = d["model"]
+    print(f"\nModel: Kaplan-Meier on past owner items still waiting at the same age, narrowed by "
+          f"{' -> '.join(m['steps'][1:])}, each step shrunk toward the last with {m['prior_n']:g} pseudo-items;"
+          f" 'low' = under {pct(m['low_p7'])} within a week. --basis shows the counts.")
 
 
 def cmd_changes(a):
@@ -432,6 +582,44 @@ def main():
         p.add_argument("b", metavar="B")
         p.set_defaults(fn=fn)
 
+    pp = sub.add_parser("project", help="projects: list, show, shelve, unshelve, update")
+    ps = pp.add_subparsers(dest="pcmd", required=True)
+    q = ps.add_parser("list", help="every project with status, counts, idle days, shelve reason")
+    q.add_argument("--active", action="store_true", help="hide shelved projects")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_project_list)
+    q = ps.add_parser("show", help="one project: shelving state, owner items with odds, history")
+    q.add_argument("name")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_project_show)
+    q = ps.add_parser("shelve", help="shelve a project: its items leave the owner's inbox/queue/to-do list")
+    q.add_argument("name")
+    q.add_argument("--reason", required=True)
+    q.add_argument("--blocker", help="free text: what it waits on")
+    q.add_argument("--blocked-by", metavar="D-N", help="the desk item that blocks it")
+    q.add_argument("--revisit", metavar="YYYY-MM-DD", help="date to look at it again")
+    q.set_defaults(fn=cmd_project_shelve)
+    q = ps.add_parser("unshelve", help="bring a shelved project back")
+    q.add_argument("name")
+    q.add_argument("--note")
+    q.set_defaults(fn=cmd_project_unshelve)
+    q = ps.add_parser("update", help="description / blocker / revisit date / reason")
+    q.add_argument("name")
+    q.add_argument("--description")
+    q.add_argument("--blocker")
+    q.add_argument("--blocked-by", metavar="D-N|none")
+    q.add_argument("--revisit", metavar="YYYY-MM-DD|none")
+    q.add_argument("--reason")
+    q.set_defaults(fn=cmd_project_update)
+
+    p = sub.add_parser("odds", help="odds the owner gets to each waiting item; chains to route around")
+    p.add_argument("--project")
+    p.add_argument("--item", metavar="D-N")
+    p.add_argument("--basis", action="store_true", help="print the counts behind each estimate")
+    p.add_argument("--all", action="store_true", help="include shelved projects")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_odds)
+
     p = sub.add_parser("projects", help="per-project rollup")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_projects)
@@ -457,6 +645,8 @@ def main():
     p.add_argument("--tag", help="alias of --project")
     p.add_argument("--project")
     p.add_argument("--kind", choices=["decision", "workstream", "todo"])
+    p.add_argument("--shelved", choices=["hide", "include", "only"], default=None,
+                   help="items of shelved projects: hide (default; shown when --project names one) | include | only")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_list)
 

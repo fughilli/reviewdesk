@@ -11,6 +11,10 @@ everything is moving:
                  and that PR is still open and not queued
   UNBLOCKED      an open item whose blockers are all finished now
   AGENT-STALE    an agent's status file has not changed for RD_STALE_MIN minutes
+  PROJECT-REVISIT   a shelved project reached its "revisit on" date
+  PROJECT-UNBLOCKED a shelved project's blocking item is finished
+
+Items of shelved projects are skipped: the owner parked them.
 
 It is an example to adapt, not part of the desk. Every integration point is an
 environment variable; leave one unset and that check is skipped.
@@ -106,7 +110,9 @@ def main():
     if pending and not runner_alive():
         probs.append(f"QUEUE-STALLED queued PRs {pending} but the merge runner is not running")
 
-    for summary in desk("/api/items?status=active")["items"]:
+    for summary in desk("/api/items?status=active&shelved=hide")["items"]:
+        if summary.get("shelved"):
+            continue
         it = desk(f"/api/items/{summary['id']}")
         iid = it["id"]
         answers = it.get("answers") or []
@@ -120,6 +126,14 @@ def main():
         title_prs = {int(x) for x in PR_RE.findall(it["title"])}
         if it.get("blocked_by") and not it.get("open_blockers") and not (title_prs & set(pending)):
             probs.append(f"UNBLOCKED D-{iid} {it['title'][:60]}: all its blockers are finished")
+
+    for c in desk("/api/projects").get("shelved", []):
+        if c.get("revisit_due"):
+            probs.append(f"PROJECT-REVISIT {c['project']} shelved {c.get('shelved_days')} d; revisit date "
+                         f"{c.get('revisit_on')} reached: unshelve it or set a new date")
+        bi = c.get("blocker_item_info") or {}
+        if bi.get("status") in ("closed", "done"):
+            probs.append(f"PROJECT-UNBLOCKED {c['project']} was shelved on D-{bi['id']}, which is {bi['status']} now")
 
     now = time.time()
     for path in lines(STATUS_FILES):

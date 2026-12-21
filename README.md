@@ -38,8 +38,15 @@ request can use it.
   date. TODOs appear as a checklist and as queue cards.
 - **Workstream requests**: the owner can open a request ("+ New workstream") for
   the agents; an agent claims it and reports progress in its thread.
-- **Projects**: every item belongs to a project; `/projects` shows a rollup per
-  project.
+- **Projects and shelving**: every item belongs to a project; `/projects` shows a
+  rollup per project. Shelve a project you are not working on (with a reason, an
+  optional blocker and a revisit date): its items leave the inbox, queue and
+  TODO list until it is unshelved, and new items filed into it are marked.
+- **Owner odds**: for every item waiting on the owner, the desk estimates the
+  chance it gets done within a day, a week and 30 days, from how past items
+  like it went ("likely in 1 day: 70%", "stale: 15% within a week"), with the
+  counts behind it. Items that wait on a low-odds TODO are flagged so agents can
+  route around it.
 - **Blocking links**: "D-2 is blocked by D-1". Blocked items wait outside the queue
   until their blockers are finished. Cycles are refused.
 - **References**: `D-12` links to a desk item. If configured, `#123` links to a
@@ -247,6 +254,41 @@ A decision the owner has answered stays out of the queue while the agent works o
 it. Items whose blockers are not finished are listed as "waiting" instead.
 The queue is ordered by priority, then due date, then age, with snoozed items last.
 
+**Projects and shelving.** Each project name is a row in `projects` (created on
+first use). A project is `active` or `shelved`; shelving records a reason, an
+optional blocker (free text and/or a desk item), the time and an optional
+"revisit on" date.
+
+```bash
+rd project list [--active]                 # status, counts, idle days, stale owner items
+rd project show NAME
+rd project shelve NAME --reason "..." [--blocker "..."] [--blocked-by D-12] [--revisit 2027-01-15]
+rd project unshelve NAME                   # the card notes "was shelved N days"
+rd project update NAME [--description ..] [--blocker ..] [--blocked-by D-N|none] [--revisit DATE|none]
+rd list --shelved hide|include|only
+```
+
+Items of a shelved project are left out of the default inbox, the review queue,
+the TODO list and the header counts; a project filter (`?project=NAME`) or
+`shelved=include` shows them. Owner answers on them still arrive in
+`rd changes`, which also reports the owner's shelve/unshelve actions under
+`projects`. New items filed into a shelved project get `filed_shelved` and `rd`
+prints a warning.
+
+**Owner odds** (`projects.py`, `rd odds [--basis]`, `GET /api/odds`). Every past
+decision (until the owner's first answer or comment) and TODO (until its first
+`done`) is an episode; closed-without-the-owner and still-open ones are
+censored. For an item that has waited `a` days, the estimate is a Kaplan-Meier
+curve over past items still waiting at age `a`, narrowed in steps: all owner
+items, then kind (decision, hands-on TODO or at-the-keyboard TODO, from title
+keywords), project, priority and the number of open TODOs. Each step is shrunk
+toward the previous one with 3 pseudo-items, starting from a vague prior with a
+14-day half-life, so a thin step barely moves the estimate. The result is
+P(done within 1 / 7 / 30 days), a label and the basis (k of n per step). An item
+whose blockers lead, directly or through other items, to an owner item under 30 %
+within a week gets `route_around`. `GET /api/odds` also lists projects that look
+dead or blocked.
+
 **Blocking.** `rd link A blocks B` makes a manual edge. An item with a blocker
 that is not `closed` or `done` shows "Blocked by D-x" and waits outside the queue.
 Mentions (`D-12` in any text) become backlinks automatically.
@@ -387,7 +429,12 @@ credential (see [Owner sign-in](#owner-sign-in)); without it they return 401.
 | GET | `/api/changes?since=ISO` | what `rd changes` prints |
 | GET | `/api/queue?project=&count=1` | the review queue: `{items, waiting, count}` |
 | GET | `/api/todos?project=` | `{open, done, count}` |
-| GET | `/api/projects` | per-project rollup |
+| GET | `/api/projects` | `{projects: [active cards], shelved: [cards]}`: counts, shelving state, owner items with odds |
+| GET | `/api/projects/<name>` | one project card + its history |
+| POST | `/api/projects/<name>/shelve` | `{reason, blocker?, blocker_item?, revisit_on?, author?}` |
+| POST | `/api/projects/<name>/unshelve` | `{note?, author?}` |
+| PATCH | `/api/projects/<name>` | `{description?, blocker?, blocker_item?, revisit_on?, shelve_reason?}` |
+| GET | `/api/odds?project=&item=` | owner odds per waiting item, `chains` to route around, `stale_projects` |
 | GET | `/api/refs/<pr\|commit\|issue>/<key>` | desk items that mention a reference, plus its URL |
 | GET | `/api/config` | the reference settings the UI uses |
 | POST | `/api/items/<id>/attachments/<att-id>/markups` | **owner**: multipart `markup` (JSON `{width, height, shapes}`), `note`, optional `png` file (the browser's rendering); returns the new markup |
@@ -489,6 +536,9 @@ can no longer change the options of an answered item.
   older database, it first copies the data directory to
   `<data-dir>/backup-<UTC timestamp>/` (a consistent SQLite snapshot plus the
   files, without the owner token and sign-in link), then migrates.
+- Schema v7 adds `projects`, `project_events` and `items.filed_shelved`. Its
+  migration creates a project row for every name in use; the backup before it is
+  the database only, since the files are untouched.
 - Converting an item between decision and TODO is logged to
   `<data-dir>/conversions-<date>.log`.
 - To back up a running desk, use `sqlite3 reviewdesk.db ".backup copy.db"` and
@@ -498,6 +548,7 @@ can no longer change the options of an answered item.
 
 ```bash
 python3 tests/smoke_test.py
+python3 tests/test_projects.py   # migration, shelving filters, the odds model
 ```
 
 The smoke test starts its own server on a free port with a temporary data
